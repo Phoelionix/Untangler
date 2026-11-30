@@ -145,7 +145,7 @@ refinement {
                  den
     sites {
       individual = "not water and not resname SOL and not resname MN and not resname CL \
-      and not resname NA and not ((resseq 21 or resseq 108) and altloc E)"
+      and not resname NA"
       torsion_angles = None
       rigid_body = None
     }
