@@ -13,7 +13,8 @@ import shutil
 
 
 def run(model_path,child_parent_altlocs_dict,preserve_parent_altlocs=False,nonexistent_parent_from_child_priority_dict={},equalize_output_occupancies=False,never_alter_lone_waters=False, nonexistent_parents_replace_child=True,
-        shake_new_conformers=0.1,out_path=None, # Angstrom
+        shake_new_conformers=0.1, # Angstrom
+        out_path=None,force_lone_altloc_label=' ', 
         ):
     out_dir = os.path.join(UntangleFunctions.UNTANGLER_WORKING_DIRECTORY,"ConformationTree","output")
     if not os.path.exists(out_dir):
@@ -40,7 +41,8 @@ def run(model_path,child_parent_altlocs_dict,preserve_parent_altlocs=False,nonex
     split_model_path=os.path.join(out_dir,UntangleFunctions.model_handle(model_path)+"_split_unrefined.pdb")
     split_specific(fmted_model,child_parent_altlocs_dict,site_tags,out_path=split_model_path,preserve_parent_altlocs=preserve_parent_altlocs,
                    split_waters=True,never_alter_lone_waters=never_alter_lone_waters,nonexistent_parent_from_child_priority_dict=nonexistent_parent_from_child_priority_dict,
-                   nonexistent_parents_replace_child=nonexistent_parents_replace_child,shake_new=shake_new_conformers)
+                   nonexistent_parents_replace_child=nonexistent_parents_replace_child,shake_new=shake_new_conformers,
+                   force_lone_altloc_label=force_lone_altloc_label)
     
     if equalize_output_occupancies:
         prepare_pdb(split_model_path,split_model_path,
