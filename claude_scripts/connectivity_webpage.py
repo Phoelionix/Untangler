@@ -23,10 +23,10 @@ ARTIFACT_SEARCH_META = ('<meta name="claude:search" content="An interactive 3D c
                         'bonds, and click a row of the table to go to a place where the connectivity differs.">')
 
 
-def model_atoms(swapped_model):
-    """The relinked model's non-water, non-hydrogen atoms, as columns (as showcase.py packs a model)."""
+def model_atoms(pdb_path):
+    """A model's non-water, non-hydrogen atoms, as columns (as showcase.py packs a model)."""
     from UntangleFunctions import PDB_Atom_Entry
-    with open(swapped_model) as f:
+    with open(pdb_path) as f:
         entries = [PDB_Atom_Entry(line) for line in f]
     atoms = [P for P in entries if P.valid and not P.is_anisou_record and not P.is_water()
              and not P.atom_name.startswith("H")]
@@ -78,7 +78,8 @@ def write_webpage(model_path, reference_path, out_dir=None, artifact=False):
     data = dict(
         title=f"{os.path.basename(model_path)} vs {os.path.basename(reference_path)}",
         model=model_path, reference=reference_path, tolerances=connections["tolerances"],
-        atoms=atoms, colors=colors, bad_color=bad_color, places=places, summary=summary,
+        atoms=atoms, reference_xyz=model_atoms(paths["fmtd_reference"])["xyz"],
+        colors=colors, bad_color=bad_color, places=places, summary=summary,
     )
     page = (TEMPLATE
             .replace("<!--SEARCH_META-->", ARTIFACT_SEARCH_META if artifact else "")
@@ -145,6 +146,7 @@ pre{font-size:12px;background:var(--card);border:1px solid var(--line);border-ra
    <label><input type="checkbox" id="filterRed" checked> Filter bad connections</label>
    <label><input type="checkbox" id="showWhite"> <i class="sw" style="background:#fff"></i>Reference connections (may not align w/ bad conn.)</label>
    <label><input type="checkbox" id="filterWhite" checked> Filter reference connections</label>
+   <label><input type="checkbox" id="showRefAtoms"> <i class="sw" style="background:#fff;border-radius:50%"></i>Reference atoms</label>
    <label>Slab ± <input type="range" id="slab" min="2" max="150" step="0.5" value="150"><output id="oslab"></output></label>
   </div>
   <div class="legend" id="legend"></div>
@@ -223,31 +225,36 @@ const scene=new THREE.Scene();scene.fog=new THREE.Fog(0x000000,10,60);
 scene.add(new THREE.AmbientLight(0xffffff,0.55));const light=new THREE.DirectionalLight(0xffffff,0.75);scene.add(light);
 const sphG=new THREE.SphereGeometry(1,10,8),tmpM=new THREE.Matrix4(),tmpQ=new THREE.Quaternion(),Y=new THREE.Vector3(0,1,0),col=new THREE.Color();
 const V=(a,i=0)=>new THREE.Vector3(a[i],a[i+1],a[i+2]);
+// balls: pts = [[position,colour]]
+function balls(pts,radius){
+ const ball=new THREE.InstancedMesh(sphG,new THREE.MeshLambertMaterial(),Math.max(1,pts.length));ball.count=pts.length;
+ pts.forEach(([E,c],t)=>{tmpM.compose(E,new THREE.Quaternion(),new THREE.Vector3(radius,radius,radius));ball.setMatrixAt(t,tmpM);ball.setColorAt(t,col.set(c))});
+ scene.add(ball);return ball;
+}
 // sticks: segs = [[A,B,colour of A's half,colour of B's half]], each drawn as two half-cylinders, plus a ball at each end
 function sticks(segs,radius){
  const g=new THREE.Group(),n=Math.max(1,segs.length);
- const cyl=new THREE.InstancedMesh(new THREE.CylinderGeometry(radius,radius,1,8,1,true),new THREE.MeshLambertMaterial(),2*n);
- const ball=new THREE.InstancedMesh(sphG,new THREE.MeshLambertMaterial(),2*n);cyl.count=ball.count=2*segs.length;
+ const cyl=new THREE.InstancedMesh(new THREE.CylinderGeometry(radius,radius,1,8,1,true),new THREE.MeshLambertMaterial(),2*n);cyl.count=2*segs.length;
  segs.forEach(([a,b,ca,cb],t)=>{
   const mid=a.clone().add(b).multiplyScalar(0.5),dir=b.clone().sub(a),len=dir.length();dir.normalize();tmpQ.setFromUnitVectors(Y,dir);
-  [[a,ca],[b,cb]].forEach(([E,c],h)=>{col.set(c);
-   tmpM.compose(E.clone().add(mid).multiplyScalar(0.5),tmpQ,new THREE.Vector3(1,len/2,1));cyl.setMatrixAt(2*t+h,tmpM);cyl.setColorAt(2*t+h,col);
-   tmpM.compose(E,new THREE.Quaternion(),new THREE.Vector3(radius,radius,radius));ball.setMatrixAt(2*t+h,tmpM);ball.setColorAt(2*t+h,col)})});
- g.add(cyl,ball);scene.add(g);return g;
+  [[a,ca],[b,cb]].forEach(([E,c],h)=>{
+   tmpM.compose(E.clone().add(mid).multiplyScalar(0.5),tmpQ,new THREE.Vector3(1,len/2,1));cyl.setMatrixAt(2*t+h,tmpM);cyl.setColorAt(2*t+h,col.set(c))})});
+ g.add(cyl,balls(segs.flatMap(([a,b,ca,cb])=>[[a,ca],[b,cb]]),radius));scene.add(g);return g;
 }
 const B=findBonds(),modelSegs=[];
 for(let t=0;t<B.length;t+=2){const i=B[t],j=B[t+1];modelSegs.push([V(P,3*i),V(P,3*j),colour(i),colour(j)])}
 const segsOf=(es,c)=>es.map(e=>[V(e.seg[0]),V(e.seg[1]),c,c]);
 const lines=sticks(modelSegs,0.07),
  red={all:sticks(segsOf(PL.flatMap(p=>p.bad),D.bad_color),0.2),shown:sticks(segsOf(PL.flatMap(p=>p.bad.filter(e=>e.s)),D.bad_color),0.2)},
- white={all:sticks(segsOf(PL.flatMap(p=>p.ref),'#ffffff'),0.1),shown:sticks(segsOf(PL.flatMap(p=>p.ref.filter(e=>e.s)),'#ffffff'),0.1)};
+ white={all:sticks(segsOf(PL.flatMap(p=>p.ref),'#ffffff'),0.1),shown:sticks(segsOf(PL.flatMap(p=>p.ref.filter(e=>e.s)),'#ffffff'),0.1)},
+ refAtoms=balls(Array.from({length:D.reference_xyz.length/3},(_,i)=>[V(D.reference_xyz,3*i),'#ffffff']),0.15);
 function showLayers(){
- lines.visible=$('#showLines').checked;
+ lines.visible=$('#showLines').checked;refAtoms.visible=$('#showRefAtoms').checked;
  for(const [L,show,filter] of [[red,'#showRed','#filterRed'],[white,'#showWhite','#filterWhite']]){
   L.all.visible=$(show).checked&&!$(filter).checked;L.shown.visible=$(show).checked&&$(filter).checked}
  dirty();
 }
-['#showLines','#showRed','#showWhite'].forEach(id=>$(id).addEventListener('change',showLayers));
+['#showLines','#showRed','#showWhite','#showRefAtoms'].forEach(id=>$(id).addEventListener('change',showLayers));
 ['#filterRed','#filterWhite'].forEach(id=>$(id).addEventListener('change',()=>{buildTable();showLayers()}));
 $('#slab').addEventListener('input',()=>{$('#oslab').textContent=(+$('#slab').value).toFixed(1)+' Å';place()});$('#oslab').textContent=$('#slab').value+' Å';
 
