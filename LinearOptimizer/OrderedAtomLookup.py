@@ -189,7 +189,8 @@ class OrderedAtomLookup: #TODO pandas?
                 name = line[12:16].strip()
                 altloc = line[16]
                 resnum = int(line[22:26])
-                if resnum in self.better_dict and name in self.better_dict[resnum] and altloc in self.better_dict[resnum][name]:
+                resname = line[17:20].strip()
+                if resnum in self.better_dict and resname==self.res_names[resnum] and name in self.better_dict[resnum] and altloc in self.better_dict[resnum][name]:
                     out_lines.append(PDB_Atom_Entry(line).new_line(new_coord=self.better_dict[resnum][name][altloc].get_coord()))
                     take_next_anisou=True
                 else:

@@ -1,7 +1,7 @@
-Bio==1.5.9
 biopython==1.81
-matplotlib==3.7.3
-numpy==1.26.4
+matplotlib==3.11.2
+numpy==2.2.0
 pulp==3.2.1
 scipy==1.13.1
 psutil==5.9.4
+pymol-open-source==3.2.0a0

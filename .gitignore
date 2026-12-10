@@ -15,3 +15,12 @@ untwist_moves_*.txt
 *.log
 4PSS_*/
 *LIG_TMP/
+*.pdb
+*.mtz
+*.geo
+*.eff
+*.cif
+*.def
+*.gz
+*.pickle
+*.yaml

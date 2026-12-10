@@ -1,5 +1,10 @@
 #%%
 from pymol import cmd
+
+# PyMOL colour for each altloc
+ALTLOC_COLORS = dict(zip("ABCDEFGHIJKLMNOPQR",
+    ["orange","purple","green","yellow","red","blue","brown","cyan","gray","darksalmon","deepolive","hotpink","deepteal","lime","sand","ruby","marine","magenta"]))
+
 def confmode(water=0,white=0,mch=0):
     water=int(water); white=int(white); mch=int(mch)
 
@@ -18,9 +23,7 @@ def confmode(water=0,white=0,mch=0):
     if white:
         cmd.color("white")
     else:
-        for c,altloc in zip(
-        ["orange","purple","green","yellow","red","blue","brown","cyan","gray","darksalmon","deepolive","hotpink","deepteal","lime","sand","ruby","marine","magenta"],
-        "ABCDEFGHIJKLMNOPQR"):
+        for altloc,c in ALTLOC_COLORS.items():
             cmd.color(c,f"alt {altloc}")
 
 

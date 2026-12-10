@@ -2551,7 +2551,8 @@ def solve(chunk_sites: list[AtomChunk],disordered_connections:dict[str,list[LP_I
             connection_type = active_constraints[0][0].connection_type if len(active_constraints)>0 else original_constraints[0][0].connection_type
             if connection_type==RestraintsHandler.BondRestraint:
                 bonds_replaced.extend(og_constraint[0] \
-                                    for og_constraint in original_constraints if og_constraint not in active_constraints)
+                                    for og_constraint in original_constraints if og_constraint not in active_constraints
+                                    and not involves_single_conformer_atom(og_constraint[0],site_assignments))
             if PLOTTING:
                 all_sigma_costs.append([(i[0].z_score,i[0].ts_distance,f[0].z_score, f[0].ts_distance) for (i,f) in zip(original_constraints,active_constraints)])
 
@@ -2618,22 +2619,7 @@ def solve(chunk_sites: list[AtomChunk],disordered_connections:dict[str,list[LP_I
             f.write(out_str)
 
         def write_bonds_replaced_to_file(bonds_replaced:list[LP_Input.Geomection],out_path):
-            out_str="Replaced bonds\n"
-            out_str+=f"Total distance = {total_distance} ({100*(diff):.3f}%)\n"
-            out_str+="==============\n"
-            
-            bond_altloc_dict={}
-            for bond in bonds_replaced:
-                key = bond.get_disordered_connection_id()
-                if key not in bond_altloc_dict:
-                    bond_altloc_dict[key]=""
-                assert bond.original()
-                bond_altloc_dict[key]+=bond.from_altlocs[-1] #FIXME assumes that child altlocs will only ever be second element of from_altlocs.
-            for disordered_id, altlocs in bond_altloc_dict.items():
-                assert len(bond.atom_chunks)==2
-                out_str+= f"{disordered_id} {altlocs}\n"
-            with open(out_path,'w') as f:
-                f.write(out_str)
+            write_changed_bonds(bonds_replaced,site_assignments,total_distance,diff,out_path)
         def write_poschanges_to_file(out_path):
             out_str="Changed coords\n"
             out_str+=f"Total distance = {total_distance} ({100*(diff):.3f}%)\n"
@@ -3087,6 +3073,59 @@ def get_swapped_file(unswapped_pdb_file,swap_file_path,swap_idx):
         print(f"run_clash_validation error - did not get model at index {swap_idx}")
         return
     return swapped_model
+
+def involves_single_conformer_atom(connection:LP_Input.Geomection,site_assignments:dict[VariableID,dict[str,str]]):
+    # A single-conformer atom is bonded to every conformer of its neighbour, so its bonds cannot change.
+    return any(len(site_assignments[VariableID.Atom(chunk)])==1 for chunk in connection.atom_chunks)
+
+def write_changed_bonds(bonds_replaced:list[LP_Input.Geomection],site_assignments:dict[VariableID,dict[str,str]],
+                        total_distance,diff,out_path):
+    # Lists bonds that changed and the altlocs involved. If this would differ between the old and 
+    # new model (which can happen with 3+ conformations) the altlocs are printed as: old --> new
+    bond_altloc_dict={}
+    new_altloc_dict:dict[str,list[set[str]]]={}
+    for bond in bonds_replaced:
+        key = bond.get_disordered_connection_id()
+        if key not in bond_altloc_dict:
+            bond_altloc_dict[key]=""
+            new_altloc_dict[key]=[set() for _ in bond.atom_chunks]
+        assert bond.original()
+        assert len(bond.atom_chunks)==2
+        bond_altloc_dict[key]+=bond.from_altlocs[-1] #FIXME assumes that child altlocs will only ever be second element of from_altlocs.
+        for i, chunk in enumerate(bond.atom_chunks):
+            new_altloc_dict[key][i].add(site_assignments[VariableID.Atom(chunk)][chunk.altloc][0])
+    lines=[]
+    any_relabelled=False
+    for disordered_id, altlocs in bond_altloc_dict.items():
+        new_sets=new_altloc_dict[disordered_id]
+        assert all(new_set==new_sets[0] for new_set in new_sets), (disordered_id,new_sets) # Same set of labels at each atom of the bond
+        new_altlocs=''.join(sorted(new_sets[0]))
+        line=f"{disordered_id} | {altlocs}"
+        if new_altlocs!=''.join(sorted(altlocs)):
+            line+=f" --> {new_altlocs}"
+            any_relabelled=True
+        lines.append(line+"\n")
+    out_str="Replaced bonds | old_model_labels --> new_model_labels\n" if any_relabelled else "Replaced bonds\n"
+    out_str+=f"Total distance = {total_distance} ({100*(diff):.3f}%)\n"
+    out_str+="==============\n"
+    out_str+="".join(lines)
+    with open(out_path,'w') as f:
+        f.write(out_str)
+
+def read_changed_bonds(path) -> list[tuple[str,str,str]]:
+    # (bond id, old model altlocs, new model altlocs) for each line of a ChangedBonds file.
+    # Also reads files written before the "|" divider.
+    bonds=[]
+    with open(path) as f:
+        for line in f:
+            if not line.startswith("Bond"):
+                continue
+            bond_id, labels = line.split("|") if "|" in line else line.split(maxsplit=1)
+            labels=labels.split()
+            old_altlocs=labels[0]
+            new_altlocs=labels[-1] # "old --> new", or just "old"
+            bonds.append((bond_id.strip(),old_altlocs,new_altlocs))
+    return bonds
 
 def swaps_file_path(out_dir,out_handle,altlocs):
     return f"{out_dir}/xLO-toFlip_{out_handle}-{''.join(sorted(altlocs))}.json"

@@ -1,6 +1,7 @@
 # Untangler
 
-Connectivity optimization for reducing strain in ensemble models.
+Connectivity optimization for reducing strain in ensemble models. For users interested only in comparing the connectivity of models, [skip to the below section](#comparing-the-connectivity-of-two-models).
+
 
 This readme is out of date!
 
@@ -51,3 +52,17 @@ simultaneously freeing the models from local minima traps that occur when
 the conformers of a single model conformation are "fitting" the electron density 
 of multiple true conformations. The goal is to reallot conformer labels to "reconnect"
 them in conformations with better geometries and which better fit the X-ray data.
+
+
+# Comparing the connectivity of two models
+
+Requires Python 3.12, [Phenix](https://phenix-online.org) (`phenix_env.sh` sourced), `tcsh` and `gnuplot`.
+
+```bash
+git clone https://github.com/Phoelionix/Untangler.git
+cd Untangler
+bash claude_scripts/install.sh python3.12
+untangler_venv/bin/python claude_scripts/compare_connectivity.py my_model.pdb my_reference.pdb
+```
+
+Both models must have the same atoms and number of altlocs per atom. Results are written to `output/compare_connectivity/my_model_vs_my_reference/`.

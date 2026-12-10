@@ -12,6 +12,7 @@ from pymol_scripts.loadBfacts import *
 from UntangleFunctions import UNTANGLER_WORKING_DIRECTORY,model_handle
 from Measures.evaluate_tangle import evaluate_tangle,get_tangled_bonds_path
 from LinearOptimizer.RestraintsHandler import RestraintsHandler
+from LinearOptimizer.Solver_sites_formulation import read_changed_bonds
 
 
 
@@ -23,6 +24,7 @@ def drawstate(
     image_out:str,
     focus:str = None, # PyMOL selection
     altlocs:list[str]=None, # altlocs to show
+    altloc_colors:dict[str,str]=None, # PyMOL colour per altloc, in place of confmode's
     reference_ground_truth_pdb_for_bad_bonds:str=None,
     #color_by_diff_from:str=None,
     bad_bonds:str=None, # pdb file that indicates bad bonds with B factors. # Output of Measures/evaluate_tangle.py
@@ -57,6 +59,8 @@ def drawstate(
     cmd.load(model_path,mol)
 
     confmode()
+    for altloc,color in (altloc_colors or {}).items():
+        cmd.color(color,f"alt {altloc}")
 
     cmd.set("line_width",linewidth)
 
@@ -77,15 +81,17 @@ def drawstate(
         if focus is None and auto_focus:
             focus=bad_bonds_sele
 
+    old_bonds=changed_bonds
     if changed_bonds_file is not None:
         assert changed_bonds is None
-        changed_bonds=changed_bonds_file_to_pymol_sele(changed_bonds_file)
+        changed_bonds=changed_bonds_file_to_pymol_sele(changed_bonds_file,new_model=True)
+        old_bonds=changed_bonds_file_to_pymol_sele(changed_bonds_file,new_model=False)
 
     if changed_bonds is not None:
         highlightconnections(model_path,"new",stick_radius=0.06,color="white",sele=changed_bonds)
         
-    if old_file_for_old_bonds is not None and changed_bonds is not None:
-        highlightconnections(old_file_for_old_bonds,"old",stick_radius=0.05,color="gray",sele=changed_bonds)
+    if old_file_for_old_bonds is not None and old_bonds is not None:
+        highlightconnections(old_file_for_old_bonds,"old",stick_radius=0.05,color="gray",sele=old_bonds)
         
     if altlocs is not None:
         cmd.hide(f"(not altloc {'+'.join(altlocs)})")
@@ -120,21 +126,17 @@ def drawstate(
     cmd.delete("all")
 
 
-def changed_bonds_file_to_pymol_sele(changed_bonds:str):
-    bond_selections=[]
-    with open(changed_bonds) as f:
-        for line in f:
-            if line.startswith("Bond"):
-                bond_str,altlocs=line.split(' ')
-                atom_strings = bond_str.split('_')[1:]
-                atom_seles=[]
-                for atom_str in atom_strings:
-                    resnum,name = atom_str.split('.')
-                    atom_seles.append(f"{resnum}/{name}")
-                bond_selections.append(
-                    f"({' or '.join(atom_seles)}) and altloc {"+".join(altlocs)}" 
-                )
-    return " or ".join(bond_selections)
+def changed_bonds_file_to_pymol_sele(changed_bonds:str,new_model:bool):
+    # Selection of the atoms in a ChangedBonds file, by their altlocs in the new model or the old one.
+    atom_selections=[]
+    for bond_id,old_altlocs,new_altlocs in read_changed_bonds(changed_bonds):
+        altlocs=new_altlocs if new_model else old_altlocs
+        for atom_str in bond_id.split('_')[1:]:
+            resnum,name = atom_str.split('.')
+            atom_selections.append(f"(resi {resnum} and name {name} and altloc {'+'.join(altlocs)})")
+    if not atom_selections:
+        return None
+    return "(" + " or ".join(atom_selections) + ")"
 
 # if __name__=="__main__":
 #     model_path,image_out=sys.argv[1:3]

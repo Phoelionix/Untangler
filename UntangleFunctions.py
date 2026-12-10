@@ -42,26 +42,21 @@ SINGLE_ALTLOC_SOLVENT=False
 cross_conf_clash_radius=20 
 
 
-########### LP Solver options ###########
-try:
-    import pulp
-    from enum import Enum
-    class Solver(Enum):
-        COIN=pulp.PULP_CBC_CMD
-        CPLX_PY=pulp.CPLEX_PY
-        CPLX_CMD=pulp.CPLEX_CMD # NOTE Need to follow "Additional environment variables per solver" section in this guide: https://coin-or.github.io/pulp/guides/how_to_configure_solvers.html
-    #UntangleFunctions.ILP_solver=Solver.CPLX_CMD
-    #UntangleFunctions.ILP_solver = Solver.CPLX_PY
-    try:
-        # TODO check this fails if CPLX isn't set up correctly
-        ILP_solver=Solver.CPLX_CMD
-        test=ILP_solver.value()
-    except:
-        print("CPLX not available. Switching to COIN.")
-        ILP_solver=Solver.COIN
-
-except:
-    pass
+# ########### LP Solver options ###########
+import pulp; from enum import Enum
+class Solver(Enum):
+    COIN=pulp.PULP_CBC_CMD
+    CPLX_PY=pulp.CPLEX_PY
+    CPLX_CMD=pulp.CPLEX_CMD # NOTE Need to follow "Additional environment variables per solver" section in this guide: https://coin-or.github.io/pulp/guides/how_to_configure_solvers.html
+# TODO fix, it doesnt seem to fail if cplx is missing
+# try:
+#     # TODO check this fails if CPLX isn't set up correctly
+#     ILP_solver=Solver.CPLX_CMD
+#     test=ILP_solver.value()
+# except:
+#     print("CPLX not available. Switching to COIN.")
+#     ILP_solver=Solver.COIN
+ILP_solver=Solver.COIN
 
 
 
@@ -545,6 +540,44 @@ ACT CH3 H3  SING N N 6"""
                 assert False
         return parent_name
 
+# Prints REMARK 290 symmetry records for a CRYST1 cell and space group (run with phenix.python).
+REMARK290_FROM_CRYST1 = r"""
+import sys
+from cctbx import crystal
+from scitbx import matrix
+cs = crystal.symmetry(unit_cell=tuple(map(float, sys.argv[1:7])), space_group_symbol=sys.argv[7])
+O = matrix.sqr(cs.unit_cell().orthogonalization_matrix())
+print("REMARK 290 CRYSTALLOGRAPHIC SYMMETRY TRANSFORMATIONS")
+print("REMARK 290 RELATED MOLECULES.")
+for i, op in enumerate(cs.space_group().all_ops(), 1):
+    R = O * matrix.sqr(op.r().as_double()) * O.inverse()
+    t = O * matrix.col(op.t().as_double())
+    for k in range(3):
+        print("REMARK 290   SMTRY%d %3d %9.6f %9.6f %9.6f %14.5f" % (k + 1, i, R(k, 0), R(k, 1), R(k, 2), t[k]))
+print("REMARK 290")
+"""
+
+def add_symmetry_records(pdb_file_path):
+    '''
+    Adds REMARK 290 symmetry records (which phenix.refine does not write) to the file,
+    generated from its CRYST1 record with Phenix's cctbx.
+    '''
+    with open(pdb_file_path) as f:
+        lines = f.readlines()
+    cryst1 = next((i for i, l in enumerate(lines) if l.startswith("CRYST1")), None)
+    assert cryst1 is not None, f"{pdb_file_path} has neither REMARK 290 symmetry records nor a CRYST1 record"
+    c = lines[cryst1]
+    cell = [c[6:15], c[15:24], c[24:33], c[33:40], c[40:47], c[47:54]]
+    try:
+        out = subprocess.run(["phenix.python", "-c", REMARK290_FROM_CRYST1, *cell, c[55:66].strip()],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise Exception(f"Could not make REMARK 290 symmetry records for {pdb_file_path} with phenix.python (is Phenix on your PATH?): {e}")
+    print(f"Added REMARK 290 symmetry records to {pdb_file_path}, from its CRYST1 record")
+    lines[cryst1:cryst1] = out.splitlines(keepends=True)
+    with open(pdb_file_path, "w") as f:
+        f.writelines(lines)
+
 def parse_symmetries_from_pdb(pdb_file_path,return_remark_290_lines=False):
     '''
     Parses the symmetry transformations from the pdb file into ndarrays and adds each to the crystal.  
@@ -590,7 +623,10 @@ def parse_symmetries_from_pdb(pdb_file_path,return_remark_290_lines=False):
             # symmetry matrices
             if line == "REMARK 290 RELATED MOLECULES.":
                 at_symmetry_xformations = True
-    assert len(sym_mtces_parsed)!=0, f"Remark 290 symmetries appear to be missing from {pdb_file_path}"
+    if len(sym_mtces_parsed)==0:
+        assert not any("SMTRY" in l for l in remark_290_lines), f"Could not parse Remark 290 symmetries from {pdb_file_path}"
+        add_symmetry_records(pdb_file_path)
+        return parse_symmetries_from_pdb(pdb_file_path,return_remark_290_lines)
     if return_remark_290_lines:
         return sym_mtces_parsed, remark_290_lines
     else:
@@ -1135,7 +1171,7 @@ class PDB_Atom_Entry:
     #     return self.atom_entry[:30]  + coord_str + self.atom_entry[54:] 
     def new_line(self,new_altloc=None,new_coord=None):
         new_altloc = new_altloc if new_altloc is not None else self.atom_entry[16:17]
-        coord_str = ''.join([f"{v:8.4f}"for v in new_coord]) if new_coord is not None else self.atom_entry[30:54]
+        coord_str = ''.join([f"{v:8.3f}"for v in new_coord]) if new_coord is not None else self.atom_entry[30:54]
         return self.atom_entry[:16]+new_altloc+self.atom_entry[17:30]+coord_str+self.atom_entry[54:]
         
 

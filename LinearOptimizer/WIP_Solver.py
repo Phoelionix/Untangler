@@ -50,6 +50,7 @@ from typing import Union
 from time import time,sleep
 import random
 from LinearOptimizer.SolverHighways import construct_highways
+from LinearOptimizer.Solver_sites_formulation import write_changed_bonds, involves_single_conformer_atom
 
 
 MUTAL_EXCLU_CONSTRAINT =True
@@ -2445,7 +2446,8 @@ def solve(chunk_sites: list[AtomChunk],disordered_connections:dict[str,list[LP_I
             connection_type = active_constraints[0][0].connection_type if len(active_constraints)>0 else original_constraints[0][0].connection_type
             if connection_type==RestraintsHandler.BondRestraint:
                 bonds_replaced.extend(og_constraint[0] \
-                                    for og_constraint in original_constraints if og_constraint not in active_constraints)
+                                    for og_constraint in original_constraints if og_constraint not in active_constraints
+                                    and not involves_single_conformer_atom(og_constraint[0],site_assignments))
             if PLOTTING:
                 all_sigma_costs.append([(i[0].z_score,i[0].ts_distance,f[0].z_score, f[0].ts_distance) for (i,f) in zip(original_constraints,active_constraints)])
 
@@ -2512,22 +2514,7 @@ def solve(chunk_sites: list[AtomChunk],disordered_connections:dict[str,list[LP_I
             f.write(out_str)
 
         def write_bonds_replaced_to_file(bonds_replaced:list[LP_Input.Geomection],out_path):
-            out_str="Replaced bonds\n"
-            out_str+=f"Total distance = {total_distance} ({100*(diff):.3f}%)\n"
-            out_str+="==============\n"
-            
-            bond_altloc_dict={}
-            for bond in bonds_replaced:
-                key = bond.get_disordered_connection_id()
-                if key not in bond_altloc_dict:
-                    bond_altloc_dict[key]=""
-                assert bond.original()
-                bond_altloc_dict[key]+=bond.from_altlocs[-1] #FIXME assumes that child altlocs will only ever be second element of from_altlocs.
-            for disordered_id, altlocs in bond_altloc_dict.items():
-                assert len(bond.atom_chunks)==2
-                out_str+= f"{disordered_id} {altlocs}\n"
-            with open(out_path,'w') as f:
-                f.write(out_str)
+            write_changed_bonds(bonds_replaced,site_assignments,total_distance,diff,out_path)
         def write_poschanges_to_file(out_path):
             out_str="Changed coords\n"
             out_str+=f"Total distance = {total_distance} ({100*(diff):.3f}%)\n"
