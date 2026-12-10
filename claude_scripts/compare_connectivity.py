@@ -161,13 +161,14 @@ def angle_between(u, v):
 
 def active_bond_measurer(fmtd_model, swapped_model, fmtd_reference):
     """
-    Returns measure(r1, n1, x, r2, n2, y) -> (angles, match_distances) for the Active bond X,Y (model atom1 altloc X
+    Returns measure(r1, n1, x, r2, n2, y) -> (angles, match_distances, L) for the Active bond X,Y (model atom1 altloc X
     bonded to model atom2 altloc Y, both matched to reference conformer L):
       angles:          (at atom1, at atom2), in the reference's coordinates: the angle between the reference's bond
                        atom1 L - atom2 L and the model's Original bond at that atom, placed on the reference atoms its
                        atoms were matched to. At atom1: atom1 L - atom2 M, M the match of atom2 X. At atom2: likewise
                        with the match of atom1 Y. 0 for a bond that is not changed.
       match_distances: (atom1 X, atom2 Y), the distance to the reference atom it was matched to
+      L:               the reference conformer; the reference's own bond is atom1 L - atom2 L
     The model supplies only the labelling: the matched reference conformer is the atom's altloc in the relinked model.
     """
     model, relinked, reference = (load(p).better_dict for p in (fmtd_model, swapped_model, fmtd_reference))
@@ -188,7 +189,7 @@ def active_bond_measurer(fmtd_model, swapped_model, fmtd_reference):
                   angle_between(ref1 - ref2, original_partner_of_2 - ref2))
         match_distances = (float(np.linalg.norm(ref1 - xyz(model, r1, n1, x))),
                            float(np.linalg.norm(ref2 - xyz(model, r2, n2, y))))
-        return angles, match_distances
+        return angles, match_distances, L
 
     return measure
 
@@ -247,18 +248,19 @@ def stretch_measurer(bonds, original_connections_file, fmtd_model):
 
 def measure_changed_bonds(bonds, fmtd_model, swapped_model, fmtd_reference, original_connections_file):
     """
-    For each changed bond, add 'angles' and 'match_distances' (see active_bond_measurer) and 'stretches'
-    (see stretch_measurer), one per Active bond.
+    For each changed bond, add 'angles', 'match_distances' and 'reference_conformers' (L; see active_bond_measurer)
+    and 'stretches' (see stretch_measurer), one per Active bond.
     """
     measure = active_bond_measurer(fmtd_model, swapped_model, fmtd_reference)
     measure_stretches = stretch_measurer(bonds, original_connections_file, fmtd_model)
     for b in bonds:
         (r1, n1), (r2, n2) = b["atoms"]
-        b["angles"], b["match_distances"], b["stretches"] = [], [], []
+        b["angles"], b["match_distances"], b["reference_conformers"], b["stretches"] = [], [], [], []
         for x, y in b["active_bonds"]:
-            angles, match_distances = measure(r1, n1, x, r2, n2, y)
+            angles, match_distances, L = measure(r1, n1, x, r2, n2, y)
             b["angles"].append(angles)
             b["match_distances"].append(match_distances)
+            b["reference_conformers"].append(L)
             b["stretches"].append(measure_stretches(r1, n1, x, r2, n2, y))
 
 
@@ -517,7 +519,8 @@ def main():
                 atoms=b["atoms"], bond_model=bond_name(m_labels, b["atoms"]), bond_reference=bond_name(r_labels, b["atoms"]),
                 bond_z=f"{fmt_z(b['z_model'])} -> {fmt_z(b['z_relinked'])}",
                 bad=[dict(conformer=x, max_angle=max(a), min_match=min(d), shown=s) for x, (a, d, s) in b["bad"].items()],
-                reference=[dict(pair=[x, y], shown=s) for (x, y), s in zip(b["active_bonds"], b["reference_shown"])],
+                reference=[dict(pair=[x, y], conformer=L, shown=s)  # drawn as the reference's bond atom1 L - atom2 L
+                           for (x, y), L, s in zip(b["active_bonds"], b["reference_conformers"], b["reference_shown"])],
             ) for b in all_bonds]), f)
 
     # ---- image
@@ -529,7 +532,9 @@ def main():
             swapped_model,                 # model coordinates, relabelled to the reference's conformers
             image,
             bad_bonds=paths["tangled_bonds_shown"],              # red: the shown bad connections
-            changed_bonds_file=paths["changed_bonds"],           # white: all the reference connections
+            reference_pdb=paths["fmtd_reference"],               # white: all the reference connections, as the
+            reference_bonds=[tuple(f"resi {r} and name {n} and alt {L}" for r, n in b["atoms"])   # reference's own bonds
+                             for b in all_bonds for L in b["reference_conformers"]],
             altloc_colors=conformer_colors([a for a in all_confs if a.strip()]),  # no red conformer
             auto_focus=args.zoom,
             save_to_most_recent_image_path=False,
@@ -544,7 +549,8 @@ def main():
         print(f"Webpage:        {paths['webpage']}")
         print(f"Image:          {image}")
         print("                lines = model coordinates connected as in the reference (coloured by reference conformer)")
-        print("                red = the shown bad connections, white = all the reference connections")
+        print("                red = the shown bad connections, white = all the reference connections (the reference's")
+        print("                own bonds, in the reference's coordinates)")
     print(f"Solver logs:    {log_dir}")
     print(f"Relinked model: {swapped_model}")
 

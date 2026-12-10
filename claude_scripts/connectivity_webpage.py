@@ -58,18 +58,21 @@ def write_webpage(model_path, reference_path, out_dir=None, artifact=False):
         summary = f.read()
 
     # Every changed bond, with each of its conformer bonds and whether compare_connectivity.py's tolerances show it.
-    # Bond ends are in the model's coordinates (the model's altlocs, as in the ChangedBonds file).
-    lookup = OrderedAtomLookup(paths["fmtd_model"], waters=False, check_consecutive_resnums=False).better_dict
-    xyz = lambda r, n, a: [round(float(v), 3) for v in lookup[r][n][a].get_coord()]
+    # Bad connections are in the model's coordinates (the model's altlocs, as in the ChangedBonds file); reference
+    # connections are the reference's own bonds, atom1 L - atom2 L in the reference's coordinates.
+    lookups = {k: OrderedAtomLookup(paths[k], waters=False, check_consecutive_resnums=False).better_dict
+               for k in ("fmtd_model", "fmtd_reference")}
+    xyz = lambda k, r, n, a: [round(float(v), 3) for v in lookups[k][r][n][a].get_coord()]
     places = []
     for b in connections["changed_bonds"]:
         (r1, n1), (r2, n2) = b["atoms"]
         places.append(dict(
             bm=b["bond_model"], br=b["bond_reference"], z=b["bond_z"], res=[r1, r2],
             bad=[dict(c=e["conformer"], a=round(e["max_angle"], 1), m=round(e["min_match"], 2), s=e["shown"],   # bad
-                      seg=[xyz(r1, n1, e["conformer"]), xyz(r2, n2, e["conformer"])]) for e in b["bad"]],
+                      seg=[xyz("fmtd_model", r1, n1, e["conformer"]), xyz("fmtd_model", r2, n2, e["conformer"])]) for e in b["bad"]],
             ref=[dict(p=",".join(e["pair"]), s=e["shown"],                                                     # reference
-                      seg=[xyz(r1, n1, e["pair"][0]), xyz(r2, n2, e["pair"][1])]) for e in b["reference"]],
+                      seg=[xyz("fmtd_reference", r1, n1, e["conformer"]), xyz("fmtd_reference", r2, n2, e["conformer"])])
+                 for e in b["reference"]],
         ))
 
     atoms = model_atoms(paths["swapped_model"])
@@ -177,7 +180,7 @@ pre{font-size:12px;background:var(--card);border:1px solid var(--line);border-ra
   </table></div>
   <details>
   <summary>Untested information</summary>
-  <p class="mute" style="margin:0 0 8px">Cartoons: the changed bond's residues, flattened onto their plane and coloured by conformer as in the viewer; grey: other atoms within ±1.6 Å of that plane; red: bad connections. Conformer letters are the model's. Bad connections: the model's conformer bonds that differ from the reference. Reference connection X,Y: the reference bonds model conformer X of the first atom to model conformer Y of the second atom. The filters hide conformer bonds within compare_connectivity.py's tolerances (<span id="tol"></span>). Max angle: largest angle (°) at an atom between the reference's bond and the bad connection, both in the reference's coordinates. Min match: smallest distance (Å) from an atom to the reference atom it was matched to.</p>
+  <p class="mute" style="margin:0 0 8px">Cartoons: the changed bond's residues, flattened onto their plane and coloured by conformer as in the viewer; grey: other atoms within ±1.6 Å of that plane; red: bad connections. Conformer letters are the model's. Bad connections: the model's conformer bonds that differ from the reference. Reference connection X,Y: the reference bonds model conformer X of the first atom to model conformer Y of the second atom; it is drawn as the reference's own bond, in the reference's coordinates. The filters hide conformer bonds within compare_connectivity.py's tolerances (<span id="tol"></span>). Max angle: largest angle (°) at an atom between the reference's bond and the bad connection, both in the reference's coordinates. Min match: smallest distance (Å) from an atom to the reference atom it was matched to.</p>
   <h2>Summary</h2>
   <pre id="summary"></pre>
   </details>

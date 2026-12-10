@@ -31,6 +31,8 @@ def drawstate(
     changed_bonds_file:str=None, # ChangedBonds file in linear optimizer log folder
     changed_bonds:str=None, # pymol selection string for bonds that changed.
     old_file_for_old_bonds:str=None, # pdb file for refrence to draw old bonds if have changed_bonds.
+    reference_pdb:str=None, # pdb file to draw reference_bonds on.
+    reference_bonds:list[tuple[str,str]]=None, # white: exactly these bonds of reference_pdb, each a pair of PyMOL selections of one atom.
     atom_worst_geometry_devs:str=None, # pdb file where B factors correspond to the z value of the worst geometry. 
     atom_worst_xray_devs:str=None,  # pdb file where B factors correspond to things like B factor deviations, and whether it is supported by the maps.
     geom_devs_highlight_threshold:float=0.2,
@@ -92,6 +94,13 @@ def drawstate(
         
     if old_file_for_old_bonds is not None and old_bonds is not None:
         highlightconnections(old_file_for_old_bonds,"old",stick_radius=0.05,color="gray",sele=old_bonds)
+
+    if reference_bonds:
+        ref_obj=highlightconnections(reference_pdb,"reference",color="white",sele=" or ".join(f"({a})" for bond in reference_bonds for a in bond))
+        cmd.unbond(ref_obj,ref_obj)  # only the given bonds, not every bond between the selected atoms
+        for a1,a2 in reference_bonds:
+            cmd.bond(f"{ref_obj} and {a1}",f"{ref_obj} and {a2}")
+        cmd.set_bond("stick_radius",0.06,ref_obj)
         
     if altlocs is not None:
         cmd.hide(f"(not altloc {'+'.join(altlocs)})")
