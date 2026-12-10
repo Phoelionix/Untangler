@@ -40,9 +40,10 @@ def model_atoms(pdb_path):
     )
 
 
-def hex_color(pymol_color):
+def hex_color(pymol_color, dull=0):
+    # dull: the fraction of mid-grey mixed in
     from pymol import cmd
-    return "#" + "".join(f"{round(255 * v):02x}" for v in cmd.get_color_tuple(pymol_color))
+    return "#" + "".join(f"{round(255 * ((1 - dull) * v + dull * 0.5)):02x}" for v in cmd.get_color_tuple(pymol_color))
 
 
 def write_webpage(model_path, reference_path, out_dir=None, artifact=False):
@@ -64,7 +65,7 @@ def write_webpage(model_path, reference_path, out_dir=None, artifact=False):
     for b in connections["changed_bonds"]:
         (r1, n1), (r2, n2) = b["atoms"]
         places.append(dict(
-            bm=b["bond_model"], br=b["bond_reference"], z=b["bond_z"],
+            bm=b["bond_model"], br=b["bond_reference"], z=b["bond_z"], res=[r1, r2],
             bad=[dict(c=e["conformer"], a=round(e["max_angle"], 1), m=round(e["min_match"], 2), s=e["shown"],   # bad
                       seg=[xyz(r1, n1, e["conformer"]), xyz(r2, n2, e["conformer"])]) for e in b["bad"]],
             ref=[dict(p=",".join(e["pair"]), s=e["shown"],                                                     # reference
@@ -72,7 +73,8 @@ def write_webpage(model_path, reference_path, out_dir=None, artifact=False):
         ))
 
     atoms = model_atoms(paths["swapped_model"])
-    colors = {a: hex_color(c) for a, c in conformer_colors(sorted(set(atoms["al"]) - {""})).items()}
+    # conformers duller than PyMOL's, so the bad connections' red stands out
+    colors = {a: hex_color(c, dull=0.4) for a, c in conformer_colors(sorted(set(atoms["al"]) - {""})).items()}
     bad_color = hex_color("red")
 
     data = dict(
@@ -127,6 +129,15 @@ table{border-collapse:collapse;font-size:12.5px;width:100%;font-variant-numeric:
 th,td{border-bottom:1px solid var(--line);padding:3px 6px;text-align:left;white-space:nowrap}
 th{position:sticky;top:0;background:var(--card)}
 tbody tr{cursor:pointer}tbody tr:hover{background:var(--card)}tr.on{outline:2px solid var(--acc);outline-offset:-2px}
+[hidden]{display:none!important}
+select{font:inherit;font-size:14px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-height:36px;cursor:pointer}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:calc(100vh - 260px);overflow:auto;padding-right:4px}
+@media(max-width:980px){.cards{max-height:60vh}}
+.card{display:block;width:100%;text-align:left;padding:6px;border-radius:8px}.card.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.card .ct{display:flex;justify-content:space-between;gap:6px;font-size:13px;font-weight:600}.card .ct small{font-weight:400;color:var(--mute);white-space:nowrap}
+.card canvas{width:100%;aspect-ratio:1;display:block;border-radius:5px;background:#000;margin:4px 0}
+.card .num{font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+details{margin-top:14px}summary{cursor:pointer;margin-bottom:8px}
 pre{font-size:12px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;overflow:auto}
 </style>
 </head>
@@ -155,13 +166,21 @@ pre{font-size:12px;background:var(--card);border:1px solid var(--line);border-ra
   <h1 id="h1">Connectivity comparison</h1>
   <div id="files" class="mute"></div>
   <h2 id="placesh"></h2>
-  <p class="mute" style="margin:0 0 8px">Click a row to go to it. Conformer letters are the model's. Bad connections: the model's conformer bonds that differ from the reference. Reference connection X,Y: the reference bonds model conformer X of the first atom to model conformer Y of the second atom. The filters hide conformer bonds within compare_connectivity.py's tolerances (<span id="tol"></span>). Max angle: largest angle (°) at an atom between the reference's bond and the bad connection, both in the reference's coordinates. Min match: smallest distance (Å) from an atom to the reference atom it was matched to.</p>
-  <div class="tablewrap"><table>
+  <div class="bar">
+   <label>Show <select id="view"><option value="cards">cartoons</option><option value="table">table</option></select></label>
+   <b id="hint"></b>
+  </div>
+  <div class="cards" id="cards"></div>
+  <div class="tablewrap" id="tablewrap" hidden><table>
    <thead><tr><th>#</th><th>Bond (model)</th><th>Bond (reference)</th><th>Bad connections</th><th>Reference connections</th><th>Bond Z</th><th>Max angle</th><th>Min match</th></tr></thead>
    <tbody id="rows"></tbody>
   </table></div>
+  <details>
+  <summary>Untested information</summary>
+  <p class="mute" style="margin:0 0 8px">Cartoons: the changed bond's residues, flattened onto their plane and coloured by conformer as in the viewer; grey: other atoms within ±1.6 Å of that plane; red: bad connections. Conformer letters are the model's. Bad connections: the model's conformer bonds that differ from the reference. Reference connection X,Y: the reference bonds model conformer X of the first atom to model conformer Y of the second atom. The filters hide conformer bonds within compare_connectivity.py's tolerances (<span id="tol"></span>). Max angle: largest angle (°) at an atom between the reference's bond and the bad connection, both in the reference's coordinates. Min match: smallest distance (Å) from an atom to the reference atom it was matched to.</p>
   <h2>Summary</h2>
   <pre id="summary"></pre>
+  </details>
  </section>
 </div>
 <script>/*THREE_JS*/</script>
@@ -185,13 +204,24 @@ $('#legend').innerHTML='Conformers (as in the reference): '+Object.entries(D.col
 $('#badsw').style.background=D.bad_color;
 // the conformer bonds currently drawn: all of them, or only the shown ones when that colour's filter is ticked
 const badOf=p=>p.bad.filter(e=>!$('#filterRed').checked||e.s),refOf=p=>p.ref.filter(e=>!$('#filterWhite').checked||e.s);
-let rows=[],cur=null;  // rows: the places listed in the table (those with a bad connection drawn)
-function buildTable(){
+let rows=[],cur=null;  // rows: the places listed in the cartoons and the table (those with a bad connection drawn)
+function buildPlaces(){
  rows=PL.map((p,i)=>i).filter(i=>badOf(PL[i]).length);cur=null;
  $('#placesh').textContent=`Changed bonds (${rows.length} of ${PL.length})`;
  $('#rows').innerHTML=rows.map((i,k)=>{const p=PL[i],bad=badOf(p),ref=refOf(p);
   return `<tr data-k="${k}"><td>${k+1}</td><td>${esc(p.bm)}</td><td>${esc(p.br)}</td><td>${esc(bad.map(e=>e.c).join(''))}</td><td>${esc(ref.map(e=>e.p).join(' ')||'-')}</td><td>${esc(p.z.replace('->','→'))}</td><td>${Math.max(...bad.map(e=>e.a)).toFixed(1)}</td><td>${Math.min(...bad.map(e=>e.m)).toFixed(2)}</td></tr>`}).join('');
+ $('#cards').innerHTML=rows.map((i,k)=>{const p=PL[i];
+  return `<button class="card" data-k="${k}"><div class="ct">#${k+1} ${esc(p.bm)}<small>bad: ${esc(badOf(p).map(e=>e.c).join(''))}</small></div><canvas></canvas><div class="num">Bond Z ${esc(p.z.replace('->','→'))}</div></button>`}).join('');
+ drawCards();
 }
+function setView(){
+ const cards=$('#view').value==='cards';
+ $('#cards').hidden=!cards;$('#tablewrap').hidden=cards;
+ $('#hint').textContent=cards?'Click a cartoon to go to it.':'Click a row to go to it.';
+ drawCards();
+ if(cur!==null)$(`#${cards?'cards':'rows'} [data-k="${cur}"]`).scrollIntoView({block:'nearest'});
+}
+$('#view').addEventListener('change',setView);
 
 /* ---------- bonds: by distance within a conformer (and to shared atoms), as showcase's findBonds ---------- */
 function findBonds(){
@@ -255,8 +285,61 @@ function showLayers(){
  dirty();
 }
 ['#showLines','#showRed','#showWhite','#showRefAtoms'].forEach(id=>$(id).addEventListener('change',showLayers));
-['#filterRed','#filterWhite'].forEach(id=>$(id).addEventListener('change',()=>{buildTable();showLayers()}));
+['#filterRed','#filterWhite'].forEach(id=>$(id).addEventListener('change',()=>{buildPlaces();showLayers()}));
 $('#slab').addEventListener('input',()=>{$('#oslab').textContent=(+$('#slab').value).toFixed(1)+' Å';place()});$('#oslab').textContent=$('#slab').value+' Å';
+
+/* ---------- cartoons: each changed bond's residues flattened onto their plane, as showcase's residue sketches (no map) ---------- */
+const SLAB_W=1.6,CART_R=5;  // half-thickness (Å) of the slab the grey neighbours are drawn from; radius (Å) of the residue atoms that set the plane
+const RES=new Map();for(let i=0;i<N;i++){if(!RES.has(A.rs[i]))RES.set(A.rs[i],[]);RES.get(A.rs[i]).push(i)}
+const FR=new Map();  // place index -> frame
+function frame(p){
+ const ends=[...p.bad,...p.ref].flatMap(e=>e.seg),c=[0,1,2].map(d=>ends.reduce((s,q)=>s+q[d],0)/ends.length);
+ const pts=[...new Set(p.res)].flatMap(r=>RES.get(r)||[]).map(i=>[0,1,2].map(d=>P[3*i+d]-c[d])).filter(q=>Math.hypot(...q)<=CART_R);
+ const C=[[0,0,0],[0,0,0],[0,0,0]];
+ for(const q of pts)for(let a=0;a<3;a++)for(let b=0;b<3;b++)C[a][b]+=q[a]*q[b];
+ const mul=v=>[0,1,2].map(a=>C[a][0]*v[0]+C[a][1]*v[1]+C[a][2]*v[2]),nrm=v=>{const l=Math.hypot(...v)||1;return v.map(x=>x/l)},dot=(u,v)=>u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+ let e1=nrm([1,0.3,0.2]);for(let t=0;t<60;t++)e1=nrm(mul(e1));
+ let e2=nrm([0.2,1,0.4]);for(let t=0;t<60;t++){e2=mul(e2);const d=dot(e2,e1);e2=nrm(e2.map((x,i)=>x-d*e1[i]))}
+ const e3=[e1[1]*e2[2]-e1[2]*e2[1],e1[2]*e2[0]-e1[0]*e2[2],e1[0]*e2[1]-e1[1]*e2[0]];
+ let half=3;for(const q of pts)half=Math.max(half,Math.abs(dot(q,e1))+1,Math.abs(dot(q,e2))+1);
+ return{c,e1,e2,e3,half};
+}
+function cartoon(cv,p,f){
+ const dpr=Math.min(devicePixelRatio||1,2),S=Math.round((cv.clientWidth||150)*dpr);cv.width=cv.height=S;
+ const g=cv.getContext('2d'),sc=S/(2*f.half),mine=new Set([...new Set(p.res)].flatMap(r=>RES.get(r)||[]));
+ const pr=q=>{const d=[q[0]-f.c[0],q[1]-f.c[1],q[2]-f.c[2]],dt=e=>d[0]*e[0]+d[1]*e[1]+d[2]*e[2];return[(f.half+dt(f.e1))*sc,(f.half-dt(f.e2))*sc,dt(f.e3)]};
+ const at=i=>pr([P[3*i],P[3*i+1],P[3*i+2]]),R2=(1.5*f.half+2)**2,near=i=>(P[3*i]-f.c[0])**2+(P[3*i+1]-f.c[1])**2+(P[3*i+2]-f.c[2])**2<R2;
+ const inSq=q=>q[0]>-0.1*S&&q[0]<1.1*S&&q[1]>-0.1*S&&q[1]<1.1*S,inSlab=q=>Math.abs(q[2])<=SLAB_W;
+ const cut=(a,b)=>{const w=b[2]>0?SLAB_W:-SLAB_W,t=(w-a[2])/(b[2]-a[2]);return[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1])]};
+ const line=(a,b)=>{g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke()};
+ g.lineCap='round';
+ // grey: the other atoms' bonds inside the slab, cut at its faces
+ const own=[];g.strokeStyle='rgba(135,138,145,.6)';g.lineWidth=1.3*dpr;g.beginPath();
+ for(let t=0;t<B.length;t+=2){const i=B[t],j=B[t+1];
+  if(mine.has(i)&&mine.has(j)){own.push([at(i),at(j),colour(A.al[i]?i:j)]);continue}
+  if(!near(i)&&!near(j))continue;
+  let a=at(i),b=at(j);const ia=inSlab(a),ib=inSlab(b);if(!(ia||ib)||!(inSq(a)||inSq(b)))continue;
+  if(!ia)a=cut(b,a);if(!ib)b=cut(a,b);g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1])}
+ g.stroke();
+ // the changed bond's residues, back to front, each bond in its conformer's colour (as in the viewer)
+ own.sort((x,y)=>(x[0][2]+x[1][2])-(y[0][2]+y[1][2]));
+ for(const[a,b,c]of own){g.strokeStyle='rgba(0,0,0,.7)';g.lineWidth=3.6*dpr;line(a,b);g.strokeStyle=c;g.lineWidth=2.2*dpr;line(a,b)}
+ // red, on top: the bad connections drawn (as the filter has them) whose ends are drawn here
+ g.strokeStyle=D.bad_color;g.lineWidth=4.5*dpr;
+ for(const q of PL){const ok=t=>p.res.includes(q.res[t]);
+  for(const e of badOf(q)){const a=pr(e.seg[0]),b=pr(e.seg[1]);
+   if(q===p||((ok(0)||inSlab(a))&&(ok(1)||inSlab(b))&&(inSq(a)||inSq(b))))line(a,b)}}
+}
+let drawToken=0;
+function drawCards(){
+ if($('#cards').hidden)return;
+ const tok=++drawToken,cards=[...$('#cards').children];let n=0;
+ const step=()=>{if(tok!==drawToken)return;const t0=performance.now();
+  while(n<cards.length&&performance.now()-t0<30){const c=cards[n++],i=rows[+c.dataset.k];
+   if(!FR.has(i))FR.set(i,frame(PL[i]));cartoon(c.querySelector('canvas'),PL[i],FR.get(i))}
+  if(n<cards.length)requestAnimationFrame(step)};
+ step();
+}
 
 let pending=false;
 function place(){
@@ -316,8 +399,8 @@ function fly(to,dist){
  step();
 }
 function go(k){
- cur=k;document.querySelectorAll('tr.on').forEach(t=>t.classList.remove('on'));
- const tr=document.querySelector(`tr[data-k="${k}"]`);tr.classList.add('on');tr.scrollIntoView({block:'nearest'});
+ cur=k;document.querySelectorAll('.on').forEach(t=>t.classList.remove('on'));
+ document.querySelectorAll(`[data-k="${k}"]`).forEach(t=>{t.classList.add('on');t.scrollIntoView({block:'nearest'})});
  const p=PL[rows[k]],bad=badOf(p),ref=refOf(p),pts=[...bad,...ref].flatMap(e=>e.seg),c=new THREE.Vector3();
  pts.forEach(q=>c.add(V(q)));c.multiplyScalar(1/pts.length);
  $('#slab').value=10;$('#slab').dispatchEvent(new Event('input'));
@@ -328,15 +411,15 @@ function whole(){
  const c=new THREE.Vector3();for(let i=0;i<N;i++)c.add(V(P,3*i));c.multiplyScalar(1/N);
  let r=0;for(let i=0;i<N;i++)r=Math.max(r,c.distanceTo(V(P,3*i)));
  $('#slab').value=Math.min(+$('#slab').max,r+4);$('#slab').dispatchEvent(new Event('input'));
- cur=null;document.querySelectorAll('tr.on').forEach(t=>t.classList.remove('on'));
+ cur=null;document.querySelectorAll('.on').forEach(t=>t.classList.remove('on'));
  view.quat.identity();fly(c,r*3.6);info('Whole model. Click a row of the table, or click an atom to centre on it.');
 }
-$('#rows').addEventListener('click',e=>{const tr=e.target.closest('tr');if(tr)go(+tr.dataset.k)});
+for(const id of ['#rows','#cards'])$(id).addEventListener('click',e=>{const t=e.target.closest('[data-k]');if(t)go(+t.dataset.k)});
 $('#reset').addEventListener('click',whole);
 const step=d=>{if(rows.length)go(cur===null?(d>0?0:rows.length-1):(cur+d+rows.length)%rows.length)};
 $('#prev').addEventListener('click',()=>step(-1));$('#next').addEventListener('click',()=>step(1));
 addEventListener('keydown',e=>{if(e.key==='['||e.key===']')step(e.key===']'?1:-1)});
-buildTable();showLayers();whole();
+setView();buildPlaces();showLayers();whole();
 }
 </script>
 </body>
