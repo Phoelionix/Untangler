@@ -59,7 +59,7 @@ them in conformations with better geometries and which better fit the X-ray data
 Requires Python 3.12, [Phenix](https://phenix-online.org) (`phenix_env.sh` sourced), `tcsh` and `gnuplot`.
 
 ```bash
-git clone https://github.com/Phoelionix/Untangler.git
+git clone -b low_compute_clash_resolution https://github.com/Phoelionix/Untangler.git
 cd Untangler
 bash claude_scripts/install.sh python3.12
 untangler_venv/bin/python claude_scripts/compare_connectivity.py my_model.pdb my_reference.pdb
