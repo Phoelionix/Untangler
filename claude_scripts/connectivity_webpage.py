@@ -388,7 +388,7 @@ function pick(e){
   const sx=(v.x+1)/2*rect.width,sy=(1-v.y)/2*rect.height,d=(sx-x)**2+(sy-y)**2;
   if(d<bd-20||(d<bd+20&&v.z<bz)){bd=d;bz=v.z;best=i}}
  if(best<0)return;
- info(`${A.rn[best]}${A.rs[best]} ${A.nm[best]}${A.al[best]?' conformer '+A.al[best]:''} (relinked model)`);
+ info(`${A.rn[best][0]+A.rn[best].slice(1).toLowerCase()}${A.rs[best]} ${A.nm[best]}${A.al[best]?', altloc '+A.al[best]:''}`);
  fly(V(P,3*best));
 }
 function info(t){$('#info').textContent=t}
@@ -412,7 +412,7 @@ function whole(){
  let r=0;for(let i=0;i<N;i++)r=Math.max(r,c.distanceTo(V(P,3*i)));
  $('#slab').value=Math.min(+$('#slab').max,r+4);$('#slab').dispatchEvent(new Event('input'));
  cur=null;document.querySelectorAll('.on').forEach(t=>t.classList.remove('on'));
- view.quat.identity();fly(c,r*3.6);info('Whole model. Click a row of the table, or click an atom to centre on it.');
+ view.quat.identity();fly(c,r*3.6);info('');
 }
 for(const id of ['#rows','#cards'])$(id).addEventListener('click',e=>{const t=e.target.closest('[data-k]');if(t)go(+t.dataset.k)});
 $('#reset').addEventListener('click',whole);
