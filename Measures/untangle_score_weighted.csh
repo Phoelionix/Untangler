@@ -54,6 +54,9 @@ set ciffiles = ""
 set rstfile = ""
 set topfile = ""
 
+set Rwork=""
+set Rfree=""
+
 set tempfile = /dev/shm/${USER}/tempfile_$$_
 
 set overridefile = ""
@@ -68,6 +71,9 @@ set ignore = ARGH
 set sigma_fudge = 3
 # flag to write out restraint files for reducing outliers
 set writefudge = 0
+
+set wxray = 1
+set cdl = True # conformer-dependent-library
 
 # const_shrink_donor_acceptor override
 set csda = 0.6
@@ -85,6 +91,7 @@ foreach arg ( $* )
     set assign = `echo $arg | awk '{print ( /=/ )}'`
     set num = `echo $Val | awk '{print $1+0}'`
     set int = `echo $Val | awk '{print int($1+0)}'`
+    
 
     if( $assign ) then
       # re-set any existing variables
@@ -283,11 +290,13 @@ phenix.molprobity flip_symmetric_amino_acids=True $ciffiles \
     outliers_only=False output.probe_dots=False \
     output.coot=True this.pdb ) >&! ${outprefix}_molprobity.log
 cp ${tmpdir}/molprobity_coot.py ${t}molprobity_coot.py
+cp ${tmpdir}/molprobity.out ${outprefix}_molprobity.out
 
 echo "geometry"
 phenix.geometry_minimization $pdbfile $ciffiles macro_cycles=0 \
   stop_for_unknowns=false \
   const_shrink_donor_acceptor=$csda \
+  cdl=$cdl \
   output_file_name_prefix=${t} >! ${outprefix}_geom.log
 # logfile is "greatest hits" only
 
@@ -455,7 +464,7 @@ tail -n 2 ${t}molprobity_coot.py |\
  awk 'BEGIN{RS="[\047]"} {print}' |\
  awk 'length()==16{atoms=atoms"|"$0}\
  /^,/ && NF>1{r0=3;gsub(",","");r=r0+$1;\
-  print "CLASH",lj(r,r0),-$1,atoms;atoms=""} \
+  print "CLASH",lj(r,r0),r,r0,-$1,atoms;atoms=""} \
   function lj0(r,r0) {if(r==0)return 1e40;return 4*((r0*2^(-1./6)/r)^12-(r0*2^(-1./6)/r)^6)}\
   function lj(r,r0) {return lj0(r,r0)-lj0(6,r0)}' |\
 sort -k2gr >! ${outprefix}_clashes.txt
@@ -474,7 +483,7 @@ if( 1 ) then
          target=obs}\
         /^NONBOND/ && obs>ideal {next}\
      {print key,"OVERRIDE",target,sigma,"|",atms}' |\
-   cat >! potential_overrides.txt
+   cat >! ${outprefix}_potential_overrides.txt
    # TYPE "OVERRIDE" newtarget sigma "|" atoms
 endif
 
@@ -1367,10 +1376,12 @@ awk '{print $0,"M"}' ${outprefix}_stats.txt >! ${t}Mstats.txt
 
 echo $energy |\
 cat - ${t}movement.txt ${t}Rstats.txt ${t}Mstats.txt |\
-awk 'NR==1{energy=$1;next}\
+awk -v wxray=$wxray -v Rwork_override=$Rwork -v Rfree_override=$Rfree 'NR==1{energy=$1;next}\
     $NF=="d"{dxyz=$3;dB=$7;next}\
     $NF=="R"{Rw=$2;Rf=$3;bond=$7;ang=$9;vdw=$13;\
-       rE=((Rf-2.0)/2.0)^2;\
+       if (Rwork_override){Rw=Rwork_override*100};\
+       if (Rfree_override){Rf=Rfree_override*100};\
+       rE=((Rf-2.0)/2.0)^2*wxray;\
        rstats=$2" "$3" "$7" "$9" "$11" "$13;next}\
     $NF=="M"{Mp=$1;Cl=$2; score=rE+energy;\
     $NF="";\

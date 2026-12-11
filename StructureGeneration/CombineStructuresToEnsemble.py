@@ -6,7 +6,7 @@ from Bio.PDB.parse_pdb_header import parse_pdb_header
 from Bio.PDB.PDBIO import PDBIO
 from Bio.PDB.StructureBuilder import StructureBuilder
 
-tag = sys.argv[1] 
+handle = sys.argv[1] 
 pdbPaths = sys.argv[2:]
 
 
@@ -44,7 +44,6 @@ for c, chain in enumerate(structs[0].get_chains()):  # loop through just the fir
         builder.init_seg(res.get_segid())
         builder.init_residue(res.get_resname(),*res.get_id())
         if res.get_id()[0] == " " or not ignoreHetero: 
-            # not a hetero
             for i, altloc in enumerate(altlocs):
                 # switch to looking at the data in the residue of conformation i
                 conformation_residue = list(list(structs[i].get_chains())[c].get_residues())[r]
@@ -61,7 +60,7 @@ builder.set_header(parse_pdb_header(pdbPaths[0]))
 
 io.set_structure(builder.get_structure())
 
-out_path = f"{tag}.pdb"
+out_path = f"{handle}.pdb"
 tmp_path = "structure_combined_tmp.pdb"
 io.save(tmp_path)
 

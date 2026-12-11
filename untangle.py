@@ -1,39 +1,124 @@
 #%%
+from typing import Any
 from LinearOptimizer import Solver
+from LinearOptimizer.Input import OrderedAtomLookup, ConstraintsHandler
 from LinearOptimizer.Swapper import Swapper
-from UntangleFunctions import assess_geometry_wE, get_R,pdb_data_dir
+from LinearOptimizer.Tag import DisorderedTag
+import UntangleFunctions
+from UntangleFunctions import assess_geometry_wE, get_R,pdb_data_dir,create_score_file,create_clashes_file,get_score,score_file_name,geo_file_name,res_is_water, parse_symmetries_from_pdb,prepare_pdb,get_altlocs_from_pdb,UNTANGLER_WORKING_DIRECTORY
 import subprocess
-import os, sys
+import os, sys,pathlib
 import numpy as np
 import shutil
 import random
+from types import SimpleNamespace 
+from multiprocessing import Pool
+from time import sleep
+from enum import Enum
+import itertools
+from Bio.PDB import PDBParser,Structure,PDBIO
+from Bio.PDB.Atom import Atom,DisorderedAtom
+import psutil
+from LinearOptimizer.Tension import GeoXrayTension
+from matplotlib import pyplot as plt
+from StructureGeneration.CombineUpdateEnsembles import combine_update_ensembles
+from StructureGeneration.interp_coords import interp_coords
+from Measures.evaluate_tangle import evaluate_tangle
+from Untwist import untwist
 
+
+
+
+DISABLE_WATER_ALTLOC_OPTIM=False
+TURN_OFF_BULK_SOLVENT=False
+CONSIDER_WE_WHEN_CHOOSING_BEST_BATCH=True
+PHENIX_ORDERED_SOLVENT=False
+TENSIONS=False  # Enables behaviours of re-enabling connection options involving high-tension sites, and, if option enabled, to scale cost by tensions
+PHENIX_FREEZE_WATER=False
+PHENIX_DISABLE_CDL=False # Disables the conformation-dependent library for phenix.refine. 
+
+TIMEOUT_MINS_FACTOR=4
+
+
+try:
+    # Test if importing works
+    global cplex
+    import cplex        
+except Exception as e:
+    print(e)
+    print("Note: CPLEX not found.") # If you have an install, check PYTHONPATH has e.g. '~/cplex_install/ILOG/CPLEX_STUDIO2211/cplex/python/3.9/x86-64_linux/' (replace 3.9 with your Python version)"
 
 
 class Untangler():
-    working_dir = os.path.abspath(os.getcwd())
-    output_dir = f"{working_dir}/output/"
-    refine_shell_file=f"Refinement/Refine.sh"
+    output_dir = os.path.join(UNTANGLER_WORKING_DIRECTORY,"output","")
+    refine_shell_file=os.path.join(UNTANGLER_WORKING_DIRECTORY,"Refinement","Refine.sh")
+    refine_refmac_shell_file=os.path.join(UNTANGLER_WORKING_DIRECTORY,"Refinement","Refine_refmac.sh")
     ####
-    debug_skip_refine = False # Skip refinement stages. Requires files to already have been generated (up to the point you are debugging).
-    debug_skip_initial_refine=True
+    # Skip stages. Requires files to already have been generated (up to the point you are debugging).
+    # If a model file hasn't been generated, will use the latest filename that exists and is expected to have been generated up to that point in the process.
+    # As of writing, untwist step is skipped if the unrestrained step is skipped.
+    debug_skip_refine = False  # Note: Can set to True alongside debug_skip_first_swaps to skip to first proposal
+    debug_phenix_ordered_solvent_on_initial=False
+    debug_skip_initial_refine=False
+    debug_skip_first_unrestrained_refine=False
+    debug_skip_first_swaps=False
+    debug_skip_first_batch_refine=False # skip to assessing best model from batch refine
+    debug_skip_first_focus_swaps=False # many swaps strategy only 
+    debug_skip_unrestrained_refine=False
+    debug_always_accept_proposed_model=True
+    auto_group_waters=False
+    never_do_unrestrained=False # Instead of unrestrained-swap-restrained... loop, just swap-restrained-swap...
+    always_allow_O_swaps=False
+    debug_main_chain_swaps_only=False
+    main_chain_swaps_only_after_first_loop=False
+    default_scoring_function = staticmethod(ConstraintsHandler.chi_z_sqr) #staticmethod(ConstraintsHandler.log_chi)
+    debug_skip_to_loop=0
+    #untwist_loop=99
+    num_loops_not_refine_H=0
+    untwist_moves_enabled=True
+    num_loops_not_untwist=0 
+    final_untwist_loop=0 # if equal to num_loops_not_untwist, will do untwist in that loop only
+    debug_skip_holton_data_generation=False
+    debug_skip_initial_holton_data_generation =debug_skip_initial_refine or (debug_skip_to_loop!=0)
+    refmac_refine_water_occupancies_initial=False
+    ##
+    PHENIX = 1
+    REFMAC = 2
+    refinement=PHENIX
+    ##
+    O_bond_change_period=5
+    main_chain_swaps_only_period=2
+    ####
+    num_threads=25
+    ## 
+    if debug_skip_first_batch_refine:
+        debug_skip_first_swaps=True
+        debug_skip_first_focus_swaps=True
+    
     class Score():
-        def __init__(self,combined,wE,R_work):
+        def __init__(self,combined,wE,R_work,R_free):
             self.wE=wE
             self.combined=combined  
             self.R_work=R_work
+            self.R_free = R_free
         def __repr__(self):
-            return f"{self.combined} | wE: {self.wE} Rwork: {self.R_work}"
+            return f"{self.combined} | wE: {self.wE} Rwork: {self.R_work} Rfree: {self.R_free}"
         @staticmethod
         def inf_bad_score()->'Untangler.Score':
-            return Untangler.Score(np.inf,np.inf,np.inf)
+            return Untangler.Score(np.inf,np.inf,np.inf,np.inf)
 
-    def __init__(self,acceptance_temperature=1,max_wE_frac_increase=0, num_end_loop_refine_cycles=8, 
-                 wc_anneal_start=0.6,wc_anneal_loops=2, starting_num_best_swaps_considered=20,
-                 max_num_best_swaps_considered=100,num_loops_water_held=0):
+    # TODO keep refining while Rfree decreasing.
+    def __init__(self,acceptance_temperature=1,max_wE_frac_increase=0, num_end_loop_refine_cycles=8,  #8,
+                 default_wc=1,endloop_wc=1,wc_anneal_start=1,wc_anneal_loops=0, starting_num_best_swaps_considered=20, # 20,
+                 max_num_best_swaps_considered=100,num_refine_for_positions_macro_cycles_phenix=3,
+                 num_loops_water_held=0,weight_factors=None,
+                 max_bond_changes=9999,altloc_subset_size=3,refine_for_positions_geo_weight=0.1,
+                 unrestrained_damp=0.5, solution_reference=None):
         self.set_hyper_params(acceptance_temperature,max_wE_frac_increase,num_end_loop_refine_cycles,
-                              wc_anneal_start,wc_anneal_loops, starting_num_best_swaps_considered,
-                              max_num_best_swaps_considered,num_loops_water_held)
+                              default_wc,endloop_wc,wc_anneal_start,wc_anneal_loops, starting_num_best_swaps_considered,
+                              max_num_best_swaps_considered,num_refine_for_positions_macro_cycles_phenix, 
+                              num_loops_water_held,max_bond_changes,altloc_subset_size,refine_for_positions_geo_weight,
+                              unrestrained_damp, solution_reference)
         self.previously_swapped = []
         self.model_handle=None
         self.current_model=None
@@ -41,39 +126,163 @@ class Untangler():
         self.best_score=self.current_score
         self.swapper:Swapper=None
         self.swaps_history:list[Swapper.SwapGroup] = [] 
-    def set_hyper_params(self,acceptance_temperature=1,max_wE_frac_increase=0, num_end_loop_refine_cycles=8, 
-                 wc_anneal_start=0.6,wc_anneal_loops=2, starting_num_best_swaps_considered=20,
-                 max_num_best_swaps_considered=100,num_loops_water_held=0):
+        self.protein_altlocs=None
+        self.solvent_altlocs=None
+        self.weight_factors = weight_factors
+        self.reference_distances=[]
+        self.reference_wrong_bonds=[]
+        self.reference_score_labels=[]
+        
+        if os.path.isdir(UntangleFunctions.separated_conformer_pdb_dir()):
+            shutil.rmtree(UntangleFunctions.separated_conformer_pdb_dir())
+        os.makedirs(UntangleFunctions.separated_conformer_pdb_dir(),exist_ok=True)
+    def set_hyper_params(self,acceptance_temperature=1,max_wE_frac_increase=0, num_end_loop_refine_cycles=2,  # 8,
+                 default_wc=1,endloop_wc=1,wc_anneal_start=1,wc_anneal_loops=0, starting_num_best_swaps_considered=5, # 20,
+                 max_num_best_swaps_considered=100,num_refine_for_positions_macro_cycles_phenix=3,
+                 num_loops_water_held=0,
+                 max_bond_changes=None,altloc_subset_size=3,refine_for_positions_geo_weight=0.1,
+                 unrestrained_damp=0.5,solution_reference=None):
         # NOTE Currently max wE increase is percentage based, 
         # but TODO optimal method needs to be investigated.
         self.n_best_swap_start=starting_num_best_swaps_considered
         self.n_best_swap_max = max_num_best_swaps_considered
+        self.num_refine_for_positions_macro_cycles_phenix=num_refine_for_positions_macro_cycles_phenix
         self.max_wE_frac_increase=max_wE_frac_increase
         self.acceptance_temperature=acceptance_temperature
         self.num_end_loop_refine_cycles=num_end_loop_refine_cycles
         self.num_loops_water_held=num_loops_water_held
+        self.default_wc=endloop_wc
+        self.endloop_wc=endloop_wc
         self.wc_anneal_start = wc_anneal_start
         self.wc_anneal_loops=wc_anneal_loops
+        self.max_bond_changes=max_bond_changes
+        self.altloc_subset_size=altloc_subset_size
+        self.refine_for_positions_geo_weight=refine_for_positions_geo_weight
+        self.unrestrained_damp=unrestrained_damp
+        self.solution_reference=solution_reference
+
+    def delete_zero_occupancy_waters(self,pdb_path,out_path):
+        assert os.path.abspath(pdb_path) != os.path.abspath(out_path)
+        solvent_res_names=["HOH"]
+        start_strs_considered = ["ATOM","HETATM"]
+        def replace_res_num(line,res_num):
+            res_num = str(res_num)
+            res_num = ' '*(4-len(res_num))+res_num
+            return line[:22]+res_num+line[26:]
+        def replace_serial_num(line,serial_num):
+            serial_num = str(serial_num)
+            serial_num = ' '*(5-len(serial_num))+serial_num
+            return line[:6]+serial_num+line[11:]
+        with open(pdb_path) as I, open(out_path,'w') as O:
+            max_resnum=0
+            max_serial_num=0
+            for line in I:
+                for s in start_strs_considered:
+                    if line.startswith(s):
+                        resname = line[17:20]
+                        if resname not in solvent_res_names:
+                            resnum = line[22:26]
+                            serial_num = line[6:11]
+                            max_resnum=max(max_resnum,int(resnum))
+                            max_serial_num=max(max_serial_num,int(serial_num))
+                        else:
+                            break
+                else: # Not modifying
+                    O.write(line)
+                    continue
+                occ = float(line[54:60].strip())
+                if occ == 0:
+                    continue
+                else:
+                    max_resnum+=1
+                    max_serial_num+=1
+                    line = replace_res_num(line,max_resnum)
+                    line = replace_serial_num(line,max_serial_num)
+                    O.write(line)
+                    
+
+    def prepare_pdb_and_read_altlocs(self,pdb_path,out_path,
+                                     sep_chain_format=False,altloc_from_chain_fix=False,ring_name_grouping=False):
+        prepare_pdb(pdb_path,out_path,
+                    sep_chain_format=sep_chain_format,
+                    altloc_from_chain_fix=altloc_from_chain_fix,
+                    ring_name_grouping=ring_name_grouping)
+        self.protein_altlocs,self.solvent_altlocs = get_altlocs_from_pdb(pdb_path)
 
     def run(self,pdb_file_path,hkl_file_path,desired_score=18.6,max_num_runs=100):
         # pdb_file_path: path to starting model
         # hkl_file_path: path to reflection data.
         # TODO Currently assume in data folder.
         assert hkl_file_path[-4:]==".mtz", f"hkl path doesn't end in '.mtz': {hkl_file_path}"
-        self.hkl_handle = os.path.basename(hkl_file_path)[:-4] 
+        self.hkl_path = os.path.abspath(hkl_file_path) 
         #assert os.path.dirname(hkl_file_path)[-5:-1]=="data", hkl_file_path    
         assert pdb_file_path[-4:]==".pdb", f"file path doesn't end in '.pdb': {pdb_file_path}"
         self.model_handle = os.path.basename(pdb_file_path)[:-4]
-        self.current_model= Untangler.output_dir+f"{self.model_handle}_current.pdb"
+        #self.current_model= Untangler.output_dir+f"{self.model_handle}_current.pdb"
+        self.current_model = Untangler.output_dir+f"{self.model_handle}_start.pdb"
         os.makedirs(Untangler.output_dir,exist_ok=True)
-        shutil.copy(pdb_file_path,self.current_model)
+        output_archive = Untangler.output_dir+".archive/"
+        os.makedirs(output_archive,exist_ok=True)
+
+        move_all_to_archive=False
+        for p in os.listdir(Untangler.output_dir):
+            fixed_folders=["refine_logs"]  # TODO put optimizer logs xLO in here
+            fp = Untangler.output_dir+p
+            if os.path.abspath(fp) != os.path.abspath(output_archive):
+                if p in fixed_folders:
+                    for sub_p in os.listdir(fp):
+                        sub_file_path=os.path.join(fp,sub_p)
+                        assert os.path.isfile(sub_file_path)  # Okay to turn this off, just at the moment don't expect fixed folders (refine_logs) to have subfolders.
+                        os.makedirs(os.path.join(output_archive,p,""),exist_ok=True)
+                        shutil.move(sub_file_path,os.path.join(output_archive,p,sub_p))
+                else:    
+                    if move_all_to_archive:
+                        shutil.move(fp,output_archive+p)
+
+        #shutil.copy(pdb_file_path,self.current_model)
+        self.prepare_pdb_and_read_altlocs(pdb_file_path,self.current_model)
+        self.symmetries = parse_symmetries_from_pdb(pdb_file_path) #TODO do in LinearOptimizer/Input. But first need to figure out why REMARK 290 is being removed... or work around it.
+        
+        if self.auto_group_waters:
+            if self.solvent_altlocs != self.protein_altlocs:
+                self.group_waters_to_altlocs(self.current_model,self.current_model)
+            assert self.solvent_altlocs==self.protein_altlocs
         self.swapper = Swapper()
 
-        initial_model=self.initial_refine(self.current_model,debug_skip=(self.debug_skip_refine or self.debug_skip_initial_refine)) 
-        self.initial_score = Untangler.Score(*assess_geometry_wE(self.output_dir,initial_model))
+
+        self.first_loop=self.loop=0 if self.debug_skip_to_loop is None else self.debug_skip_to_loop
+        
+        skip_init = (self.debug_skip_refine or self.debug_skip_initial_refine or self.first_loop>0)
+        if not skip_init:
+            initial_model=self.initial_refine(self.current_model,debug_skip=skip_init) 
+        else:
+            if self.first_loop==0:
+                prev_initial_model_path = self.get_out_path(f"initial",add_loop_num=False)
+                if os.path.exists(prev_initial_model_path):
+                    initial_model = prev_initial_model_path
+                else:
+                    initial_model=self.current_model
+                print(f"Warning, starting from {self.current_model}")
+            elif self.first_loop > 0:
+                initial_model= self.current_model_name_at_loop(self.first_loop)
+        assert os.path.exists(initial_model), f"expected model file not found at {initial_model}"
+        print("Initial model:", initial_model)
+        self.current_model=initial_model
+
+        model_for_initial_score = pdb_file_path
+        if self.loop!=0:
+            model_for_initial_score = initial_model
+        if not self.debug_skip_holton_data_generation and not self.debug_skip_initial_holton_data_generation:
+            self.initial_score = Untangler.Score(*assess_geometry_wE(model_for_initial_score))
+        else:
+            if not os.path.exists(score_file_name(model_for_initial_score)):
+                create_score_file(model_for_initial_score)
+            self.initial_score = Untangler.Score(*get_score(score_file_name(model_for_initial_score)))
         self.current_score = self.best_score = Untangler.Score.inf_bad_score()# i.e. force accept first solution
-        shutil.copy(initial_model,self.current_model)
-        self.loop=0
+        if self.first_loop>0:
+            self.current_score=self.best_score=self.initial_score
+        # if initial_model!=self.current_model:
+        #     shutil.copy(initial_model,self.current_model)
         
         while (self.current_score.combined > desired_score and self.loop < max_num_runs): 
             print(f"Initial score: {self.initial_score}")
@@ -94,92 +303,810 @@ class Untangler():
 
 
     def step(self):
-        # working_model = self.refinement_loop()
-        # self.propose_model(working_model)
         self.refinement_loop()
 
-    def refinement_loop(self,two_swaps=True):
-        # working_model stores the path of the current model. It changes value during the loop.
-        # TODO if stuck (tried all candidate swap sets for the loop), do random flips or engage Metr.Hastings or track all the new model scores and choose the best.
-        working_model = self.refine_for_positions(self.current_model,debug_skip=self.debug_skip_refine) 
+
+    def skip_swaps(self):
+        return self.debug_skip_first_swaps and self.loop == self.first_loop
+    def swap_specific_residues(self,resnames,swapper,tensions,model_to_swap:str,file_tag,altloc_subset_size=15,cycles=1):
+        if not self.skip_swaps():
+            print(f"Optimizing connections of {', '.join(resnames)} residues")
+        return self.many_swapped(swapper,tensions,model_to_swap,True,altloc_subset_size=altloc_subset_size,allowed_resnames=resnames,cycles=cycles,file_tag=file_tag,
+                                 forbidden_atom_bond_changes=["C","N"],  # Because otherwise could ruin angle with not considered atoms. TODO need to automate this sort of decision-making! If only some atoms are allowed, need to include all restraints that involve the atoms even those that do not involve allowed atoms
+                                 forbid_altloc_changes=["C","N"]) # Bad (as in highly likely missing better solutions), but currently necessary for solve time to be feasible. Presumably because haven't included connections that involve "non-active" atoms
+    def swap_cysteines(self,swapper,tensions,model_to_swap:str,altloc_subset_size=15):
+       return self.swap_specific_residues(["CYS"],swapper,tensions,model_to_swap,file_tag="CysSwaps",altloc_subset_size=altloc_subset_size)
+
+
+    def get_altloc_subsets(self,altloc_subset_size,num_combinations):
+        altloc_subsets = [None]
+        if len(self.protein_altlocs)>altloc_subset_size:
+            altloc_subsets = []
+            altlocs_tmp = [altloc for altloc in self.protein_altlocs]
+            random.shuffle(altlocs_tmp)
+            assert ' ' not in self.protein_altlocs
+            while len(altlocs_tmp) >= altloc_subset_size and len(altloc_subsets) < num_combinations:  
+                altloc_subsets.append(altlocs_tmp[:altloc_subset_size])
+                del altlocs_tmp[:altloc_subset_size]
+        return altloc_subsets
+
+    #TODO resample if sample same subsets as last cycle
+    def many_swapped(self,swapper,tensions,model_to_swap:str,restrained_refine_pdb_file_path:str,allot_protein_independent_of_waters:bool,altloc_subset_size=3,num_combinations=30,cycles=3,conformer_stats=False,
+                     file_tag="manySwaps", allowed_resnums=None,allowed_resnames=None,forbidden_atom_bond_changes=[],forbidden_atom_any_connection_changes=[],forbid_altloc_changes=[]):
         
-        self.swapper.clear_candidates()
-        atoms, connections = Solver.MTSP_Solver(working_model, protein_sites=True,water_sites=False).calculate_paths(
-            clash_punish_thing=False,
-            nonbonds=False   # Use later when swapping waters. i.e. we look for the best protein conformation and allot waters after.
-        )
-        num_best_solutions=min(self.loop+self.n_best_swap_start,self.n_best_swap_max) # increase num solutions we search over time...
-        swaps_file_path = Solver.solve(atoms,connections,out_dir=self.output_dir,
-                                        out_handle=self.model_handle,
-                                        num_solutions=num_best_solutions,
-                                        force_sulfur_bridge_swap_solutions=True)
+        # forbidden_atom_bond_changes:  atom names for which  bonds involving them should not be changed.
+        
+        #TODO try strategy of making one altloc as good as possible, while other can be terrible.
+        
+        #TODO try strategy of focusing on worst conformers
+
+        working_model = f"{self.output_dir}/{self.model_handle}_{file_tag}{self.loop}.pdb"
+        
+        all_swaps=[]
+        if self.skip_swaps():
+            return working_model, ["Unknown"]
+
+        
+        measure_wE_after=False
+        debug_prev_subset = None
+        #debug_prev_subset=["D","B"]
+        #debug_prev_subset=[ "A", "B"]
+        #debug_prev_subset=[ "E", "C"]
+        #debug_prev_subset=[ "D", "H"]
+        #debug_prev_subset=[ "V", "B"]
+        #debug_prev_subset=[ "t", "e","O"]
+        #debug_prev_subset=["p", "C", "t", "J"]
+        if debug_prev_subset is None or (not os.path.exists(working_model)):
+            self.delete_zero_occupancy_waters(model_to_swap,working_model) 
+            #shutil.copy(model_to_swap,working_model)
+        if len(self.protein_altlocs)<=altloc_subset_size:
+            cycles = 1 # No point repeating if considering all at once.
+
+
+        if conformer_stats:
+            Solver.LP_Input.prepare_geom_files(model_to_swap,self.protein_altlocs,water_swaps=False)
+
+        for r in range(cycles):
+            #altloc_subset_combinations:itertools.combinations[tuple[str]] = list(itertools.combinations(self.protein_altlocs, altloc_subset_size))
+            #print("num possible combinations:",len(altloc_subset_combinations))
+            #if len(altloc_subset_combinations) > num_combinations:
+                #altloc_subset_combinations = random.sample(altloc_subset_combinations,num_combinations)
+
+            # ITerate over unique sets, since we are creating geom files for all altloc subsets in the below loop
+            altloc_subsets=self.get_altloc_subsets(altloc_subset_size,num_combinations)
+
+            debug_skip_geom_file_prep=False
+            #altloc_subsets=["teO"]
+            #altloc_subsets=["tsO"]
+            if debug_prev_subset is not None:
+                measure_wE_after=True
+                altloc_subsets=[debug_prev_subset]
+            elif not debug_skip_geom_file_prep:
+                UntangleFunctions.clear_geo() # Mainly space concerns.
+                # TODO should be preparing geo file for one conformation. Barring clashes (and maybe some nonbonds?) it is all calculated in LinearOptimizer.input 
+                # TODO swaps can create nonbond issues that are not recorded due to not being present in geo file?
+                Solver.LP_Input.prepare_geom_files(working_model,altloc_subsets,allowed_resnames=allowed_resnames,
+                                                      water_swaps=(altloc_subset_size==2))
+                if self.loop==0:
+                    create_clashes_file(restrained_refine_pdb_file_path)
+            else:
+                print("Warning: reusing old geom files")
+
+            for n, altloc_subset in enumerate(altloc_subsets): 
+                header=f"=========Altloc Allotment {n+1}/{len(altloc_subsets)}, Cycle {r+1}/{cycles}=========="
+                print(f"\n{header}\n{'-'*len(header)}")
+                if altloc_subset is None:
+                    print("Optimizing connections")
+                else:
+                    print(f"Optimizing connections across altlocs {', '.join(altloc_subset)}")
+                process = psutil.Process()
+                print("Memory usage (MB):",psutil.Process(os.getpid()).memory_info().rss / 1024 ** 2)
+
+                cand_models, cand_swaps = self.candidate_models_from_swapper(swapper,1,tensions,working_model,restrained_refine_pdb_file_path,allot_protein_independent_of_waters,
+                                                                   altloc_subset=altloc_subset,need_to_prepare_geom_files=False,need_to_prepare_restrained_model_clashes=False,
+                                                                   resnums=allowed_resnums,resnames=allowed_resnames,forbidden_atom_bond_changes=forbidden_atom_bond_changes,
+                                                                   forbidden_atom_any_connection_changes=forbidden_atom_any_connection_changes,
+                                                                   forbid_altloc_changes=forbid_altloc_changes)
+                assert len(cand_models)==len(cand_swaps)==1
+                if not debug_prev_subset:
+                    shutil.move(cand_models[0],working_model)
+                else:
+                    shutil.move(cand_models[0],working_model[:-4]+"_debug_"+''.join(altloc_subset)+".pdb")
+                all_swaps.extend(cand_swaps[0])
+
+                if measure_wE_after:
+                    struct=PDBParser().get_structure("struct",working_model)
+                    a_coordstom_lookup = OrderedAtomLookup(struct.get_atoms(),
+                                                                protein=True,waters=not allot_protein_independent_of_waters,
+                                                                altloc_subset=altloc_subset)   
+                    #temp_path=working_model[:-4]+"_subsetOut.pdb"
+                    temp_path=Solver.LP_Input.subset_model_path(working_model,altloc_subset)[:-4]+"Out.pdb"
+                    a_coordstom_lookup.output_as_pdb_file(reference_pdb_file=working_model,out_path=temp_path)
+                    assess_geometry_wE(temp_path)
+
+                    if conformer_stats:
+                        Solver.LP_Input.prepare_geom_files(working_model,self.protein_altlocs,water_swaps=False)
+
+            if debug_prev_subset is not None:
+                raise Exception("End debug")
+
+        print("=======End Altloc Allotment=============\n")
+        return working_model, all_swaps
+    def candidate_models_from_swapper(self,swapper:Swapper,num_solutions,tensions,model_to_swap:str,restrained_refine_pdb_file_path:str,allot_protein_independent_of_waters:bool,altloc_subset=None,
+                                      need_to_prepare_geom_files=True,need_to_prepare_restrained_model_clashes=True, read_prior_run=False,
+                                      resnums=None,resnames=None,forbidden_atom_bond_changes=[],forbidden_atom_any_connection_changes=[],forbid_altloc_changes=[],
+                                      MAIN_CHAIN_ONLY=False,SIDE_CHAIN_ONLY=False,NO_CB_CHANGES=False,num_sols_already_saved_this_loop=0): #TODO refactor as method of Swapper class
+        # TODO should be running solver for altloc set partitioned into subsets, not a single subset. 
+        
+        #scoring_function_list = [ConstraintsHandler.e_density_scaled_dev,ConstraintsHandler.chi,ConstraintsHandler.prob_weighted_stat]
+        #scoring_function_list = [ConstraintsHandler.prob_weighted_stat,ConstraintsHandler.prob_weighted_stat,ConstraintsHandler.e_density_scaled_dev,ConstraintsHandler.e_density_scaled_dev]
+        #scoring_function_list = [ConstraintsHandler.prob_weighted_stat]
+        #scoring_function_list = [ConstraintsHandler.prob_weighted_stat,ConstraintsHandler.chi,ConstraintsHandler.e_density_scaled_dev]
+        #scoring_function_list = [ConstraintsHandler.chi]
+        #scoring_function_list = [ConstraintsHandler.dev_sqr]
+        #scoring_function_list = [ConstraintsHandler.log_chi] 
+        #scoring_function_list = [ConstraintsHandler.chi] #
+        scoring_function_list = [self.default_scoring_function]
+        #scoring_function_list = [ConstraintsHandler.prob_weighted_stat]
+        #scoring_function_list = [ConstraintsHandler.e_density_scaled_dev]
+        scoring_function = scoring_function_list[self.loop%len(scoring_function_list)]
+        print(f"Using scoring function: {scoring_function.__name__}")
+
+        if self.debug_skip_holton_data_generation or read_prior_run:
+            #Override
+            need_to_prepare_geom_files=False
+            need_to_prepare_restrained_model_clashes=False
+        
+        # keep altloc_subset None if all subsets. This is to save regenerating some files and to make it clear from file names when we are using a subset.
+        num_altlocs = len(altloc_subset) if altloc_subset is not None else len(self.protein_altlocs)
+        do_water_swaps=(self.protein_altlocs==self.solvent_altlocs) and num_altlocs==2
+        if need_to_prepare_geom_files:
+            self.prepare_pdb_and_read_altlocs(model_to_swap,model_to_swap,sep_chain_format=False,
+                                              ring_name_grouping=True) #NOTE 
+            Solver.LP_Input.prepare_geom_files(model_to_swap,[altloc_subset],
+                                                  waters = True,
+                                                  water_swaps=do_water_swaps)
+            need_to_prepare_geom_files=False
+        if need_to_prepare_restrained_model_clashes:
+            create_clashes_file(restrained_refine_pdb_file_path)
+
+        swapper.clear_candidates()
+        out_handle=f"{self.model_handle}-{self.loop}"
+            
+        if not read_prior_run:
+            alternate_atoms=[]
+            if self.num_loops_not_untwist<=self.loop<=self.final_untwist_loop and self.untwist_moves_enabled:
+                # Get allowed untwist moves 
+                alternate_atoms = self.get_untwist_moves(model_to_swap)
+            atoms, connections = Solver.LP_Input(model_to_swap, restrained_refine_pdb_file_path, tensions, self.symmetries, ignore_waters=False,altloc_subset=altloc_subset,resnums=resnums,resnames=resnames,alternate_atoms=alternate_atoms).calculate_paths(
+                scoring_function=scoring_function,
+                clash_punish_thing=False,
+                nonbonds=True,   # Note this won't look at nonbonds with water if ignore_waters=True. 
+                water_water_nonbond = not DISABLE_WATER_ALTLOC_OPTIM, 
+                constraint_weights=self.weight_factors,
+            )
+            swaps_file_path, bonds_changed,distances = Solver.solve(atoms,connections,out_dir=self.output_dir,
+                                            out_handle=out_handle,
+                                            num_solutions=num_solutions,
+                                            force_sulfur_bridge_swap_solutions=False, #True
+                                            protein_sites=True, 
+                                            inert_water_sites=DISABLE_WATER_ALTLOC_OPTIM,
+                                            water_sites= not allot_protein_independent_of_waters,
+                                            forbid_altloc_changes=dict(name=forbid_altloc_changes),
+                                            forbidden_atom_bond_changes=dict(name=forbidden_atom_bond_changes),
+                                            forbidden_atom_any_connection_changes=dict(name=forbidden_atom_any_connection_changes),
+                                            MAIN_CHAIN_ONLY=MAIN_CHAIN_ONLY,SIDE_CHAIN_ONLY=SIDE_CHAIN_ONLY,NO_CB_CHANGES=NO_CB_CHANGES,
+                                            max_bond_changes=self.max_bond_changes,
+                                            NO_ISOLATED_O_BOND_CHANGES=self.no_isolated_O_bond_swaps(),
+                                            #water_sites=False,
+                                            )
+        else:
+            swaps_file_path = Solver.swaps_file_path(out_dir=self.output_dir,out_handle=out_handle)
         
         # Translate candidate solutions from LinearOptimizer into swaps lists
         # Try proposing each solution until one is accepted or we run out.
-        self.swapper.add_candidates(swaps_file_path) # Note sorted then added to end. So it will go through one loaded set first, then next if no improvements found there.
+        swapper.add_candidates(swaps_file_path) #
     
+        candidate_models:list[str]=[]
+        candidate_swaps:list[Swapper.SwapGroup]=[]
+        candidate_model_dir = self.get_candidate_model_dir()
+        os.makedirs(candidate_model_dir,exist_ok=True)
+        
+        if num_sols_already_saved_this_loop == 0:
+            # Remove files from any previous call
+            for file in os.listdir(candidate_model_dir):
+                path = candidate_model_dir+file
+                assert  os.path.abspath(path) != os.path.abspath(model_to_swap)
+                os.remove(path) 
 
-        pre_swap_model = working_model
-        while self.swapper.solutions_remaining()>0: 
+        i = num_sols_already_saved_this_loop
+        print(f"Applying swaps to {model_to_swap}")
+        while swapper.solutions_remaining()>0: 
             ### Swap on unrestrained model ###
-            working_model, swaps = self.swapper.run(pre_swap_model)
+            working_model, swapGroup = swapper.run(model_to_swap)
             
-            # Swap waters
-            atoms, connections = Solver.MTSP_Solver(working_model, protein_sites=False,water_sites=True).calculate_paths(
-            clash_punish_thing=False,
-            nonbonds=True 
-            )
-            print("Allotting waters")
-            waters_swapped_path = Solver.solve(atoms,connections,out_dir=self.output_dir,
-                                                    out_handle=self.model_handle,
-                                                    num_solutions=1,
-                                                    force_sulfur_bridge_swap_solutions=False)
-            water_swapper = Swapper()
-            water_swapper.add_candidates(waters_swapped_path)
-            if len(water_swapper.swap_groups_sorted[0].swaps)!=0:
-                print("Found better water altloc allotments")
-                working_model, _ = water_swapper.run(working_model)
-            print("Waters unchanged")
-
-            print(f"Refining for {swaps}")
-            working_model=self.regular_refine(working_model,debug_skip=self.debug_skip_refine)
-            new_model_was_accepted = self.propose_model(working_model)
-
-            if not new_model_was_accepted and two_swaps:
-                #### Swap again on restrained model. Take Best solution only.  ###
-                atoms, connections = Solver.MTSP_Solver(working_model,protein_sites=True,water_sites=False).calculate_paths(
-                    clash_punish_thing=False,
-                    nonbonds=True
+            swap_sequence = [swapGroup]
+            if not DISABLE_WATER_ALTLOC_OPTIM and allot_protein_independent_of_waters:
+                ## Swap waters with protein altlocs fixed
+                atoms, connections = Solver.LP_Input(working_model, tensions, self.symmetries,ignore_waters=False).calculate_paths(
+                scoring_function=scoring_function,
+                clash_punish_thing=False,
+                nonbonds=True,
+                constraint_weights=self.weight_factors,
                 )
-        
-                unswap_file_path = Solver.solve(atoms,connections,out_dir=self.output_dir,out_handle=self.model_handle,num_solutions=1,force_sulfur_bridge_swap_solutions=False)
-                unswapper = Swapper()
-                unswapper.add_candidates(unswap_file_path)
-                if len(unswapper.swap_groups_sorted[0].swaps)!=0: # TODO or if unswaps == swaps
-                    working_model, _ = unswapper.run(working_model)
-
-                    working_model=self.regular_refine(working_model,debug_skip=self.debug_skip_refine)
-                    new_model_was_accepted = self.propose_model(working_model)
+                print("Allotting waters")
+                #TODO args in dict so don't repeat massive list of args.
+                waters_swapped_path, bonds_changed, distances = Solver.solve(atoms,connections,out_dir=self.output_dir,
+                                                        out_handle=out_handle,
+                                                        num_solutions=1,
+                                                        force_sulfur_bridge_swap_solutions=False,
+                                                        protein_sites=True,
+                                                        water_sites=True,
+                                                        inert_protein_sites=True, # NOTE
+                                                        forbid_altloc_changes=dict(name=forbid_altloc_changes),
+                                                        forbidden_atom_bond_changes=dict(name=forbidden_atom_bond_changes),
+                                                        forbidden_atom_any_connection_changes=dict(name=forbidden_atom_any_connection_changes),
+                                                        MAIN_CHAIN_ONLY=MAIN_CHAIN_ONLY,SIDE_CHAIN_ONLY=SIDE_CHAIN_ONLY,NO_CB_CHANGES=NO_CB_CHANGES,
+                                                        max_bond_changes=self.max_bond_changes,
+                                                        NO_ISOLATED_O_BOND_CHANGES=self.no_isolated_O_bond_swaps(),
+                                                        )
+                water_swapper = Swapper()
+                water_swapper.add_candidates(waters_swapped_path)
+                waterSwapGroup = []
+                if len(water_swapper.swap_groups_sorted[0].swaps)!=0:
+                    print("Found better water altloc allotments")
+                    working_model, waterSwapGroup = water_swapper.run(working_model)
                 else:
-                    print("Continuing, no unswaps found")
+                    print("Waters unchanged")
+                swap_sequence.append(waterSwapGroup)
+            
+                
+            moved_path =  f"{candidate_model_dir }{i+1}.pdb"
+            candidate_models.append(moved_path)
+            candidate_swaps.append(swap_sequence)
+            shutil.move(working_model,moved_path) 
+            i+=1
+        return candidate_models,candidate_swaps
+    
+    def get_candidate_model_dir(self):
+        return os.path.join(self.output_dir,"swapOptions",f"{self.model_handle}_{self.loop}","")
+    def determine_best_model(self,model_dir, altloc_subset=None, minimize_R=True,minimize_wE=True,regenerate_R=False):
+        assert minimize_R or minimize_wE # both is okay too
 
-            if new_model_was_accepted:
-                self.swaps_history.append(swaps)
-                self.write_swaps_history()
-                break
+
+        models = os.listdir(model_dir)
+        models = [os.path.join(model_dir,m)  for m in models]
+        best_both_decrease = np.inf
+        best = np.inf
+        best_tie_breaker_meas=np.inf
+
+        global pooled_method # not sure if this is a good idea. Did this because it tries to pickle but fails if local. Try replacing with line: multiprocessing.set_start_method(‘fork’)
         
-        #return working_model 
+        models_for_scoring=[]
+        for model in models:
+            if altloc_subset is None or altloc_subset == "full":
+                modified_model = model
+            else:
+                struct=PDBParser().get_structure("struct",model)
+                a_coordstom_lookup = OrderedAtomLookup(struct.get_atoms(),
+                                                            protein=True,waters=True,
+                                                            altloc_subset=altloc_subset)   
+                #temp_path=working_model[:-4]+"_subsetOut.pdb"
+                temp_path=Solver.LP_Input.subset_model_path(model,altloc_subset)[:-4]+"Out.pdb"
+                a_coordstom_lookup.output_as_pdb_file(reference_pdb_file=model,out_path=temp_path)
+                modified_model=temp_path
+            models_for_scoring.append(modified_model)
+
+
+        def pooled_method(i):
+            create_score_file(models_for_scoring[i],
+                              reflections_for_R = self.hkl_path if regenerate_R else None,
+                              skip_fail=True)
+
+        with Pool(self.num_threads) as p:
+            p.map(pooled_method,range(len(models)))
+                
+        for m in models:
+            if not m[0].split("_")[-1].isnumeric():
+                sort_numeric=False
+                break
+        else:
+            sort_numeric=True
+        if sort_numeric:
+            sorted_zip = sorted(zip(models,models_for_scoring),key=lambda x: int(x[0].split("_")[-1]))
+            models, models_for_scoring = zip(*sorted_zip)
+
+        best_model_idx=None
+        for i, model_for_scoring in enumerate(models_for_scoring):
+            print(models[i])
+            score_file=score_file_name(model_for_scoring)
+            if not os.path.exists(score_file):
+                continue
+            combined, wE, Rwork, Rfree = get_score(score_file)
+            #print("Python read | model score wE Rwork Rfree | ",model,combined, wE, Rwork, Rfree)
+            if minimize_wE != minimize_R:
+                meas, tie_breaker_meas = (Rfree, wE) if minimize_R else (wE,Rfree) 
+                if ((meas < best)
+                or (meas == best and tie_breaker_meas < best_tie_breaker_meas)
+                ):
+                    best = meas
+                    best_tie_breaker_meas=tie_breaker_meas
+                    best_model_idx = i
+
+
+            else: 
+                find_best_both_decrease=True
+                if find_best_both_decrease:
+                    # Find best Combined Score, but where both decrease relative to current score if possible.
+                    if Rfree < self.current_score.R_free and wE < self.current_score.wE:
+                        assert combined < self.current_score.combined
+                        if combined < best_both_decrease:
+                            best_both_decrease = combined
+                            best_model_idx = i
+                if best_both_decrease == np.inf and combined < best:
+                    # finding the best possible score
+                    best = combined # this score is not used if looking for best where both decrease AND a result is found where both wE and Rfree decrease
+                    best_model_idx = i
+        best_model = models[best_model_idx]
+        best_untangler_score=Untangler.Score(*get_score(score_file_name(models_for_scoring[best_model_idx]),verbose=False))
+        print(f"Best: {os.path.basename(best_model)} ({best_untangler_score})")
+        return best_model
+                
+
+
+
+    class Strategy(Enum):
+        Batch=0
+        SwapManyPairs=1
+        
+
+    def untwist(self,working_model,num_unrestrained_cycles=2,skip=False):
+        if len(self.protein_altlocs)!=2:
+            print("Skipping untwists due to more than 2 protein altlocs")
+            return working_model
+        out_path = self.get_out_path("untwist_ref")
+        if skip:
+            return out_path
+                    
+        untwist_path = self.get_out_path("untwist")
+        print("Performing untwist moves")
+        untwisted_model, _ = untwist.apply_all_untwists_for_two_conformations(working_model)
+        shutil.copy(untwisted_model,untwist_path)
+
+        positions_refined_model = self.refine_for_positions(untwist_path,loops_override=num_unrestrained_cycles,debug_skip=skip,tag="Untwist") 
+
+        shutil.move(positions_refined_model,out_path)
+
+        if self.solution_reference is not None:
+            self.track(out_path,label=f"Untwist")
+
+        return out_path
+    
+    #TODO only allow the atoms untwisted to be refined.
+    def get_untwist_moves(self,working_model,num_unrestrained_cycles=2, debug_skip_refine=False):
+        if len(self.protein_altlocs)!=2:
+            print("Skipping untwists due to more than 2 protein altlocs")
+            return []
+                    
+        print("Performing untwist moves")
+        untwisted_models,changes_only_models = untwist.apply_all_untwists_for_two_conformations(working_model)
+        
+
+
+        from Untwist.detect_twists import relative_orientation
+
+        for i, (untwisted_model,changes_only_model) in enumerate(zip(untwisted_models,changes_only_models)):
+            print(f"Refining model with set of untwist moves {i+1}/{len(untwisted_models)} with all untwists")
+            # copy_path = self.get_out_path(f"untwist-{i}_")
+            # shutil.copy(untwisted_model,copy_path)
+            positions_refined_model = self.refine_for_positions(untwisted_model,loops_override=num_unrestrained_cycles,debug_skip=debug_skip_refine,tag=f"Untwist-{i}_") 
+            this_run_alternates,this_run_disallowed_alternates = untwist.get_untwist_atom_options_that_survived_unrestrained(
+                positions_refined_model,working_model, changes_only_model,
+                #min_ratio_real_sep_on_fake_sep=1,
+                min_ratio_real_sep_on_fake_sep=0.75,
+                min_twist_angle=45,
+                max_gap_close_frac=0.5,
+                exclude_H=True)
+            new_alternate_atoms=[]
+            new_alternate_atoms_already_with_moves=[]
+            if i == 0:
+                alternate_atoms, disallowed_alternates=this_run_alternates, this_run_disallowed_alternates
+                new_alternate_atoms=alternate_atoms
+            else: 
+                for b in this_run_alternates:
+                    rel_orient_diff_min=20 # degrees
+                    for a in alternate_atoms:
+                        if DisorderedTag.from_atom(b)==DisorderedTag.from_atom(a):
+                            a_coords,b_coords=[ordrd.get_coord() for ordrd in a], [ordrd.get_coord() for ordrd in b]
+                            assert len(a_coords)==len(b_coords)==2
+                            rel_orient = relative_orientation(a_coords[0]-a_coords[1],b_coords[0]-b_coords[1])
+                            if rel_orient_diff_min <= abs(rel_orient) <=180-rel_orient_diff_min:
+                                new_alternate_atoms_already_with_moves.append(b)
+                    for a in disallowed_alternates:
+                        if DisorderedTag.from_atom(b)==DisorderedTag.from_atom(a):
+                            new_alternate_atoms.append(b)
+                            disallowed_alternates.remove(a)
+                alternate_atoms.extend(new_alternate_atoms_already_with_moves)
+                alternate_atoms.extend(new_alternate_atoms)
+            print(f"New allowed not already with moves: {' '.join([str(DisorderedTag.from_atom(a)) for a in new_alternate_atoms])}")
+            print(f"New allowed that already had moves: {' '.join([str(DisorderedTag.from_atom(a)) for a in new_alternate_atoms_already_with_moves])}")
+
+        print(f"Alternate atom positions (untwist moves that are consistent with X-ray data): {' '.join([str(DisorderedTag.from_atom(a)) for a in alternate_atoms])}")
+        print(f"Disallowed (candidate untwist moves that disagree with X-ray data): {' '.join([str(DisorderedTag.from_atom(a)) for a in disallowed_alternates])}")
+
+        # save_path=self.untwist_path()
+        # with open(save_path,"w") as f:
+
+
+        return alternate_atoms
+    def untwist_path(self):
+        return os.path.join(self.output_dir,f"{self.model_handle}_untwists_{self.loop}")
+    
+    def no_isolated_O_bond_swaps(self):
+        return ((self.loop%self.O_bond_change_period!=0) 
+                and not self.always_allow_O_swaps)
+    def refinement_loop(self,two_swaps=False,allot_protein_independent_of_waters=False,strategy=None): 
+        # working_model stores the path of the current model. It changes value during the loop.
+        # TODO if stuck (tried all candidate swap sets for the loop), do random flips or engage Metr.Hastings or track all the new model scores and choose the best.
+        
+
+        # if strategy is None:
+        #     if len(self.protein_altlocs) <= 3:
+        #         strategy=Untangler.Strategy.Batch
+        #     else:
+        #         strategy=Untangler.Strategy.SwapManyPairs
+        strategy=Untangler.Strategy.Batch
+        #strategy=Untangler.Strategy.SwapManyPairs
+
+        working_model = self.current_model
+ 
+        
+        if not self.never_do_unrestrained:        
+            # Do we skip unrestrained refinement this loop?
+            skip_unrestrained = self.debug_skip_refine or self.debug_skip_unrestrained_refine or (self.loop==self.first_loop and self.debug_skip_first_unrestrained_refine)
+
+            if (self.loop+1)%10==0 and not skip_unrestrained: # XXX
+                self.working_model = self.nice_long_refine(working_model)
+
+            working_model = self.refine_for_positions(working_model,debug_skip=skip_unrestrained) 
+            if self.solution_reference is not None and not skip_unrestrained: 
+                self.track(working_model,label=f"Unrestrained")
+            #self.track(working_model,label=f"Unrestrained")
+
+            # if self.loop>=self.loops_without_untwist:
+            #     working_model = self.untwist(working_model,skip=skip_unrestrained)
+
+            # if self.loop==self.untwist_loop:
+            #     working_model = self.untwist(working_model,skip=skip_unrestrained)
+            #     print("Resetting score")
+            #     self.current_score = Untangler.Score.inf_bad_score()
+
+            if skip_unrestrained and not os.path.exists(working_model):
+                working_model = self.current_model
+
+        # if self.solution_reference is not None:
+        #     self.track(working_model,label=f"preSwap")
+
+                
+        num_best_solutions=min(self.loop+self.n_best_swap_start,self.n_best_swap_max) # increase num solutions we search over time...
+        
+        assert working_model[-4:]==".pdb"
+        old_working_model=working_model
+        working_model = old_working_model[:-4]+"_fmtd.pdb"
+        self.prepare_pdb_and_read_altlocs(old_working_model,working_model,
+                                          ring_name_grouping=True #NOTE
+                                          )
+
+        def get_tensions(restrained_model,unrestrained_model):
+            if not (skip_unrestrained and os.path.exists(geo_file_name(unrestrained_model))): # XXX risky..
+                create_score_file(unrestrained_model)
+            if not os.path.exists(geo_file_name(restrained_model)): 
+                create_score_file(restrained_model)
+            tensions = GeoXrayTension([restrained_model,unrestrained_model],self.symmetries,water_water_nonbond=not DISABLE_WATER_ALTLOC_OPTIM).site_tensions
+
+            print("Highest tension sites:")
+            highest_sites = sorted(tensions, key=tensions.get, reverse=True)[:10]
+            for key in highest_sites:
+                print(key, tensions[key])
+
+            plt.hist(list(tensions.values()),bins=50)
+            plt.savefig("tmp.png")
+            plt.close()
+
+
+            # Negative tensions are set to 0
+            for key in tensions:
+                tensions[key]=max(0,tensions[key])
+            ###
+            return tensions
+
+        measure_preswap_postswap = False
+        swaps = None
+        if measure_preswap_postswap:
+            preswap_score = Untangler.Score(*assess_geometry_wE(working_model))
+        if strategy == Untangler.Strategy.Batch:
+            
+            ## 
+            altloc_subsets=[]
+            kwargs_list = []
+
+
+            # Limited options
+            if ((self.loop+(self.main_chain_swaps_only_period-1))%self.main_chain_swaps_only_period!=0
+                and not self.debug_main_chain_swaps_only
+                and not (self.main_chain_swaps_only_after_first_loop and self.loop>0)): # All options
+                subset_size=self.altloc_subset_size
+                num_combinations=3 
+                altloc_subsets.extend(self.get_altloc_subsets(subset_size,num_combinations))
+                kwargs_list.extend([{} for _ in altloc_subsets])
+            
+            else: # Focused swaps V2
+                #focused_subset_size =7 
+                focused_subset_size =self.altloc_subset_size 
+                num_focused_combinations=3
+                focused_subsets = self.get_altloc_subsets(focused_subset_size,num_focused_combinations)
+                for subset in focused_subsets:
+                    #for key in ["NO_CB_CHANGES","MAIN_CHAIN_ONLY"]:
+                    for key in ["MAIN_CHAIN_ONLY"]:
+                            print(f"Considering {key}")
+                            altloc_subsets.append(subset)
+                            kwargs_list.append({key:True})
+
+
+            
+
+
+            skip_batch_refine = (self.debug_skip_first_batch_refine and self.loop==self.first_loop) or self.debug_skip_refine 
+
+            # if self.loop==6:
+            #      altloc_subsets=[["B","A","C"]]
+            cand_models,cand_swaps = [],[]
+            num_sols_stored=0  # FIXME only will load latest file if skipping first swaps. Should load all models in the swapOptions directory.
+            last_altloc_subset="NOT SET" # NOTE None means all altlocs!
+            tensions=None
+            altloc_subsets_list=[] # tracks the altloc_subset used in generating each candidate model 
+            for altloc_subset,kwargs in zip(altloc_subsets,kwargs_list):
+                if skip_batch_refine:
+                    continue
+                skip_swaps = self.debug_skip_first_swaps and self.loop==self.first_loop
+                ## TENSIONS ##  #TODO make the one generated for post unrestrained be the same path as generated by candidate_models_From_Swapper so don't need to reuse.
+                def get_subset_model(full_model):
+                    struct=PDBParser().get_structure("struct",full_model)
+                    a_coordstom_lookup = OrderedAtomLookup(struct.get_atoms(),
+                                                                protein=True,
+                                                                waters=True,
+                                                                altloc_subset=altloc_subset)   
+                    #temp_path=working_model[:-4]+"_subsetOut.pdb"
+                    out_path=Solver.LP_Input.subset_model_path(full_model,altloc_subset)[:-4]+"Out.pdb"
+                    a_coordstom_lookup.output_as_pdb_file(reference_pdb_file=full_model,out_path=out_path)
+                    return out_path
+                need_to_prepare_geom_models=True 
+                if not skip_swaps:
+                    if altloc_subset!=last_altloc_subset: 
+                        #TODO uncomment out once get_subset_model generates subset model to same path as candidate_models_from_swapper AND the model generated is the same (e.g. if excluding water, it should too).
+                        unrestrained_subset_model = get_subset_model(working_model); #need_to_prepare_geom_models=False
+                        restrained_subset_model = get_subset_model(self.current_model)
+                        if TENSIONS:
+                            assert False, "need to ring swap self.current_model"
+                            tensions = get_tensions(restrained_subset_model,unrestrained_subset_model)
+                            assert tensions is not None, "??"
+                    if TENSIONS:
+                        assert tensions is not None,(altloc_subset,last_altloc_subset)
+                else:
+                    need_to_prepare_geom_models=False 
+                ###############
+
+                loop_cand_models,loop_cand_swaps = self.candidate_models_from_swapper(self.swapper,num_best_solutions,tensions,working_model,self.current_model, allot_protein_independent_of_waters,
+                                        need_to_prepare_geom_files=need_to_prepare_geom_models,need_to_prepare_restrained_model_clashes=self.loop==0, read_prior_run=skip_swaps,
+                                        altloc_subset=altloc_subset,num_sols_already_saved_this_loop=num_sols_stored,**kwargs)
+                altloc_subsets_list.extend((altloc_subset,)*len(loop_cand_models))
+                cand_models.extend(loop_cand_models)
+                cand_swaps.extend(loop_cand_swaps)
+                num_sols_stored+=len(loop_cand_models)
+                last_altloc_subset=altloc_subset
+
+        elif strategy == Untangler.Strategy.SwapManyPairs:
+            tensions = get_tensions(self.current_model,working_model) if TENSIONS else None
+
+            swaps_focused = None
+            # FOCUS SWAPS (TODO better name)
+            if (not self.debug_skip_first_focus_swaps) or self.loop!=self.first_loop:
+                #working_model,swaps_cys = self.swap_cysteines(self.swapper,working_model)
+                working_model,swaps_cys = self.swap_cysteines(self.swapper,tensions,working_model)
+                #working_model,swaps_tyr = self.swap_specific_residues(["TYR"],self.swapper,tensions,working_model,file_tag="TyrSwaps")
+                swaps_focused = swaps_cys#+swaps_tyr
+
+            ##
+
+            independent_sulfur_approach=False
+            forbidden_atom_any_connection_changes=[]
+            if independent_sulfur_approach:
+                forbidden_atom_any_connection_changes.append("SG")
+            working_model,swaps = self.many_swapped(self.swapper,tensions,working_model,self.current_model,allot_protein_independent_of_waters,
+                                                    forbidden_atom_any_connection_changes=forbidden_atom_any_connection_changes,
+                                                    altloc_subset_size=self.altloc_subset_size)
+            if swaps_focused is not None:
+                swaps = swaps_focused+swaps
+            if measure_preswap_postswap:
+                postswap_score = Untangler.Score(*assess_geometry_wE(working_model))
+                print("Score preswap:",preswap_score) 
+                print("Score postswap:",postswap_score) 
+            working_model=self.regular_refine(working_model,debug_skip=self.debug_skip_refine)
+        else:
+            raise Exception(f"Invalid strategy {strategy}")
+        
+        def refine_attempt(working_model,alternate_strategy=False):  # XXX
+            if strategy == Untangler.Strategy.Batch:
+                # TODO refinements should be initiated after optimizer solution found.
+                refine_H_before_end=self.loop>=self.num_loops_not_refine_H 
+                refine_hydrogens_in_batch = False
+                refine_hydrogens_post_batch=False
+                
+                refined_model_dir = self.regular_batch_refine(cand_models,altloc_subsets_list=altloc_subsets_list,
+                                                            refine_H=refine_hydrogens_in_batch,
+                                                            alternate_strategy=alternate_strategy, # XXX
+                                                            debug_skip=skip_batch_refine,
+                                                            refine_H_before_end=refine_H_before_end)
+                
+                #working_model = self.determine_best_model(refined_model_dir)
+                minimize_wE = CONSIDER_WE_WHEN_CHOOSING_BEST_BATCH
+                minimize_R=True
+                if not (altloc_subsets is None or all([v is None for v in altloc_subsets])):
+                    minimize_R=False
+                    minimize_wE=True
+
+                subset_folders=os.listdir(refined_model_dir)
+                assert len(subset_folders)>0           
+                subset_combine_model=working_model[:-4]+"_postRefine.pdb"  
+                for altloc_string in subset_folders:
+                    subset_dir=os.path.join(refined_model_dir,altloc_string)
+                    if not os.path.isdir(subset_dir):
+                        continue
+                        
+                    subset_best_model = self.determine_best_model(subset_dir,altloc_subset=altloc_string, 
+                                                            minimize_R=minimize_R,minimize_wE=minimize_wE) 
+                    if altloc_string == "full": #XXX
+                        assert len(subset_folders)==1
+                        working_model=subset_best_model
+                    else:
+                        if not skip_batch_refine:
+                            combine_update_ensembles(subset_combine_model,
+                                                    [working_model,subset_best_model], 
+                                                    [None,altloc_string])
+                        working_model=subset_combine_model
+                    
+                    
+                
+                    # #### TODO Sucks make better ####
+                    swaps=None
+                    if not skip_batch_refine:
+                        best_model_before_refined = os.path.basename(subset_best_model).split("_")[-1]
+                        candidate_model_dir = self.get_candidate_model_dir()
+                        best_model_before_refined = candidate_model_dir+best_model_before_refined
+                        swaps = cand_swaps[cand_models.index(best_model_before_refined)]
+                        if measure_preswap_postswap:
+                            postswap_score = Untangler.Score(*assess_geometry_wE(best_model_before_refined))
+                            print("Score preswap:",preswap_score) 
+                            print("Score postswap:",postswap_score) 
+                    # ################################
+                
+                score_file_needs_generation=False
+                if altloc_subsets is None or all([v is None for v in altloc_subsets]):
+                    end_out_path=self.get_out_path(f"loopEnd")
+                    if refine_hydrogens_in_batch or refine_hydrogens_post_batch:
+                        #TODO this should be done for all of the models outputted in the batch not just the best
+                        if refine_hydrogens_post_batch:
+                            print("Refining for H geo")
+                            working_model=self.regular_refine(working_model,num_loops_override=1, disable_nqh_flips=True,refine_H=True,
+                                                            wc_override=10,
+                                                            hold_protein_override=True,hold_water_override=True,
+                                                            runtag="focusH",debug_skip=self.debug_skip_refine)
+
+                        print("Refining best model of batch with riding H")
+                        working_model=self.regular_refine(working_model,num_loops_override=1, disable_nqh_flips=True,refine_H=False,
+                                                        runtag=None,debug_skip=self.debug_skip_refine)     
+                        assert working_model==end_out_path
+                        score_file_needs_generation=True
+                    else:
+                        UntangleFunctions.copy_model_and_geo(working_model,end_out_path)
+                        working_model=end_out_path
+                else:
+                    print("Refining all conformers for best model")
+                    working_model=self.regular_refine(working_model,num_loops_override=5, disable_nqh_flips=True,refine_H=True,
+                                                    runtag="E1",debug_skip=self.debug_skip_refine,
+                                                    timeout_mins=20)
+                    working_model=self.regular_refine(working_model,num_loops_override=2, disable_nqh_flips=False, ordered_solvent=False,
+                                                    runtag="E2",delete_old_model_when_done=False,debug_skip=self.debug_skip_refine,
+                                                    timeout_mins=20)
+                    working_model=self.regular_refine(working_model,num_loops_override=5, disable_nqh_flips=True,
+                                                    runtag=None,delete_old_model_when_done=False,debug_skip=self.debug_skip_refine,
+                                                    timeout_mins=10)
+                    score_file_needs_generation=True
+            elif strategy == Untangler.Strategy.SwapManyPairs:
+                working_model=self.regular_refine(working_model,debug_skip=self.debug_skip_refine)
+            else:
+                raise Exception(f"Invalid strategy {strategy}")
+            
+
+            if score_file_needs_generation:
+                create_score_file(working_modelH)
+            return working_model,swaps
+        
+        # XXX
+        use_high_wc_single_cycle_alt_strategy=False
+        out_path,swaps1 = refine_attempt(working_model,alternate_strategy=False)
+        end_out_path=self.get_out_path(f"loopEnd")
+        if use_high_wc_single_cycle_alt_strategy:
+            model_option_1 = self.get_out_path("outA")
+            model_option_2 = self.get_out_path("outB")
+            UntangleFunctions.copy_model_and_geo(out_path,model_option_1)
+            
+            out_path,swaps2 = refine_attempt(working_model,alternate_strategy=True)
+            UntangleFunctions.copy_model_and_geo(out_path,model_option_2)
+            score_1 = Untangler.Score(*get_score(score_file_name(model_option_1)))
+            score_2 = Untangler.Score(*get_score(score_file_name(model_option_2)))
+            if score_2.combined < score_1.combined:
+                working_model, swaps=model_option_1,swaps1
+            else:
+                working_model, swaps=model_option_2,swaps2
+            UntangleFunctions.copy_model_and_geo(working_model,end_out_path)
+            working_model = end_out_path
+        else:
+            working_model,swaps = out_path,swaps1
+        assert working_model==end_out_path
+        
+        new_model_was_accepted = self.propose_model(working_model)
+        
+        '''
+        if not new_model_was_accepted and two_swaps:
+            #### Swap again on restrained model. Take Best solution only.  ###
+            unswapper=Swapper()
+            cand_models,cand_swaps = self.candidate_models_from_swapper(unswapper,1,working_model,allot_protein_independent_of_waters)
+
+            raise Exception("Unimplemented")
+            if "unswapper.swap_groups_sorted[0].swaps has a non water swap": # TODO or if unswaps == swaps
+                working_model = self.determine_best_model(refined_model_dir)
+                swaps += cand_swaps[cand_models.index(working_model)]
+                new_model_was_accepted = self.propose_model(working_model)
+
+            else:
+                print("Continuing, no unswaps found")
+        '''
+
+        if new_model_was_accepted and swaps is not None:
+            self.swaps_history.append(swaps)
+            self.write_swaps_history()
+        
     def write_swaps_history(self):
         with open(f"{self.output_dir}refine_logs/swapHistory_{self.model_handle}.txt","w") as f:
             f.writelines('\n'.join([str(swap) for swap in self.swaps_history]))
 
+    def track(self,model,label):
+        print(f"Tracking tangle at {label}")
+        ignore_nonbond=False
+        num_wrong_bonds,distance = evaluate_tangle(model,self.solution_reference,ignore_nonbond=ignore_nonbond,scoring_function=self.default_scoring_function,weight_factors=self.weight_factors)
+        self.reference_wrong_bonds.append(num_wrong_bonds)
+        self.reference_distances.append(distance)
+        self.reference_score_labels.append(f"{label}-{self.loop}")
+        print(self.reference_wrong_bonds)
+        print(self.reference_distances)
+        print(self.reference_score_labels)
+
     def propose_model(self,working_model):
+        new_score = Untangler.Score(*get_score(score_file_name(working_model)))
         
-        new_combined, new_wE,new_R = assess_geometry_wE(self.output_dir,working_model)
-        new_score = Untangler.Score(new_combined,new_wE,new_R)
+
+        # Get the distance from the solution reference
+        if self.solution_reference is not None:
+            self.track(working_model,label=f"end")
+
         #deltaE = new_wE-self.current_score.wE # geometry only
-        deltaE = new_combined-self.current_score.combined  # include R factor
-        max_wE_increase = self.max_wE_frac_increase*self.current_score.wE
+        if CONSIDER_WE_WHEN_CHOOSING_BEST_BATCH:
+            deltaE = new_score.combined-self.current_score.combined  # include R factor
+            max_wE_increase = self.max_wE_frac_increase*self.current_score.wE
+        else:
+            deltaE = new_score.R_free-self.current_score.R_free  # include R factor
+            max_wE_increase = self.max_wE_frac_increase*self.current_score.R_free
         if self.current_score.wE==np.inf:
             max_wE_increase = np.inf
         p_accept = self.P_accept_swap(
@@ -187,77 +1114,547 @@ class Untangler():
             max_wE_increase=max_wE_increase
         )
         outcome,set_new_model="xXx Rejected xXx",False
-        if random.random() < p_accept:
-            self.current_model = self.next_current_model_name()
-            shutil.copy(working_model,self.current_model)
+        if random.random() < p_accept or self.debug_always_accept_proposed_model:
+            self.current_model = working_model
+            #accepted_path=self.get_out_path(f"Accepted{self.loop}")
             self.current_score = new_score
             if self.best_score.combined > self.current_score.combined:
+                print(f"previous_best: {self.best_score}")
                 self.best_score = self.current_score
             outcome,set_new_model="oOo Accepted oOo",True
+            shutil.copy(working_model,self.get_out_path(f"Accepted"))
         print(f"{outcome} proposed model change with score of {new_score} (P_accept: {p_accept:.2f}) ")
+        UntangleFunctions.copy_model_and_geo(self.current_model,self.next_current_model_name())
+        self.current_model = self.next_current_model_name()
         return set_new_model
 
+
+
+    def current_model_name_at_loop(self,i):
+        return self.get_out_path(f"current{i}",add_loop_num=False)
     def next_current_model_name(self):
+        return self.current_model_name_at_loop(self.loop+1)
         return Untangler.output_dir+f"{self.model_handle}_current_{self.loop}.pdb"
 
     def initial_refine(self,model_path,**kwargs)->str:
         # Try to get atoms as close to their true positions as possible
-        for wc, wu, n_cycles in zip([1,0.5,0.2,0.1],[1,0,0,0],[2,4,5,5]):
+        params=list(zip([1,0.5,0.2,0.1],[1,0,0,0],[2,4,5,5],[0,0,0,0]))
+        for i, (wc, wu, n_cycles, phenix_shake) in enumerate(params):
+        #for wc, wu, n_cycles in zip([1,0.5],[1,0],[8,4]):
+        #for wc, wu, n_cycles in zip([1],[1],[self.num_end_loop_refine_cycles]):
+            tag="" if (i == len(params)-1) else f"-{i}"
+            if self.refinement==self.PHENIX:
+                refine_params = self.get_refine_params_phenix(
+                    "initial"+tag,
+                    model_path=model_path,
+                    num_macro_cycles=n_cycles,
+                    wc=wc,
+                    wu=wu,
+                    hold_water_positions=self.holding_water(),
+                    refine_occupancies=False,
+                    ordered_solvent=PHENIX_ORDERED_SOLVENT or self.debug_phenix_ordered_solvent_on_initial,
+                    shake=phenix_shake,
+                    refine_hydrogens=True, # XXX
+                )
+            elif self.refinement == self.REFMAC:
+                refine_params=self.get_refine_params_refmac(
+                    "initial"+tag,
+                    model_path=model_path,
+                    unrestrained=False,
+                    # max_trials=100,
+                    max_trials=150,
+                    min_trials=0,
+                    dampA=0.1,
+                    dampB=0.1,
+                    dampC=0.25,
+                    wc=0.5,
+                    refine_water_occupancies=self.refmac_refine_water_occupancies_initial
+                )
             model_path = self.refine(
-                model_path,
-                "initial",
-                num_macro_cycles=n_cycles,
-                wc=wc,
-                wu=wu,
-                hold_water_positions=True,
+                refine_params,
+                timeout_mins=15,
                 **kwargs
             )
         return model_path
 
-    def refine_for_positions(self,model_path,**kwargs)->str:
-        return self.refine(
-            model_path,
-            "unrestrained",
-            #num_macro_cycles=1,
-            num_macro_cycles=3,
-            wc=0,
-            #hold_water_positions=True,
-            hold_water_positions=self.holding_water(),
-            **kwargs
-        )
+    def refine_for_positions(self,model_path,loops_override=None,tag="",**kwargs)->str:
+
+        # TODO CRITICAL measure how geo changes. Use this to weight geo in altloc assignment (if it changes little, weight it less).
+
+        next_model=model_path
+        # No idea why need to do this loop. But otherwise it jumps at 1_xyzrec
+        def damp(last_model,next_model):
+            print(last_model,next_model)
+            if self.unrestrained_damp > 0:
+                preinterp_path = next_model[:-4]+"preinterp.pdb"
+                if not ("debug_skip" in kwargs and kwargs["debug_skip"]==True):
+                    shutil.move(next_model,preinterp_path)
+
+                print("Interpolating unrestrained.")
+                print(f"Initial: {get_R(last_model,self.hkl_path)}")
+                print(f"Before: {get_R(preinterp_path,self.hkl_path)}")
+                interp_coords(next_model,last_model,preinterp_path,weightA=self.unrestrained_damp)
+                print(f"After: {get_R(next_model,self.hkl_path)}")
+        if self.refinement==self.PHENIX:
+            num_loops = self.num_refine_for_positions_macro_cycles_phenix if loops_override is None else loops_override
+            for n in range(num_loops): # Workaround phenix using decreasing geo weight each loop.
+                if n > 0:
+                    moved_path=f"{next_model[:-4]}_last.pdb"
+                    shutil.move(next_model,moved_path)
+                    next_model=moved_path
+                refine_params = self.get_refine_params_phenix(
+                    f"unrestrained{tag}{self.loop}",
+                    model_path=next_model,
+                    num_macro_cycles=1,
+                    #wc=0,
+                    wc=self.refine_for_positions_geo_weight,
+                    #wu=0,
+                    #wc=0.25,
+                    hold_water_positions=True,
+                    refine_hydrogens=True, # XXX
+                    disable_NQH_flips=True,
+                    max_sigma_movement_of_selected=0.1, # applies to protein if restrain_protein_movement is True. But unsure if it is doing anything (as in recip space?)
+                    restrain_protein_movement=True, 
+                )
+                last_model=next_model
+                next_model = self.refine(
+                    refine_params,
+                    **kwargs
+                )
+                damp(last_model,next_model)
+        elif self.refinement == self.REFMAC:
+            refine_params=self.get_refine_params_refmac(
+                f"unrestrained{tag}{self.loop}",
+                model_path=next_model,
+                #unrestrained=True,
+                unrestrained=False,
+                # dampA=0.004,
+                # dampB=0.01,
+                # dampA=0.02,
+                # dampB=0.04,
+                wc=1,
+                # dampA=0.5,
+                # dampB=0.5,
+                # dampC=0.5,
+                dampA=0.05,
+                dampB=0.25,
+                dampC=0.5,
+                min_trials=1,
+                max_trials=3,
+            )
+            last_model=next_model
+            next_model = self.refine(
+                refine_params,
+                **kwargs
+            )
+            damp(last_model,next_model)
+
+        return next_model
     
-    def regular_refine(self,model_path,**kwargs)->str:
+        
+    #TODO regular_batch_refine and regular_refine should get refine params from same source 
+    def regular_batch_refine(self,model_paths:list[str],altloc_subsets_list=None, refine_H=False,alternate_strategy=False, refine_H_before_end=False,**kwargs):
+
+        
+        #######
+        # if initial_H_geom_refine:  # Try to prevent unnecessary H clashes
+        #     new_model_handles=[]
+        #     param_set:list[tuple[SimpleNamespace,list[str]]] = []
+        #     assert self.refinement==self.PHENIX
+
+        #     for i, model in enumerate(model_paths):
+        #         altloc_subset = altloc_subsets_list[i] if (altloc_subsets_list is not None) else None
+        #         out_handle=f"focusH{self.loop}-{i+1}"
+        #         new_model_handles.append(out_handle)
+        #         refine_params = self.get_refine_params_phenix(
+        #             out_handle,
+        #             model_path=model,
+        #             num_macro_cycles=1,
+        #             wc=10,
+        #             ordered_solvent=False,
+        #             refine_occupancies=False,
+        #             max_sigma_movement_of_selected=1,
+        #             altloc_subset=altloc_subset,
+        #             refine_hydrogens=True,
+        #             hold_protein_positions=True,
+        #             hold_water_positions=True,
+        #             )
+        #         param_set.append(refine_params)
+        #     out_dir = self.batch_refine(f"focusH{self.loop}",param_set,**kwargs)
+        #     model_paths = [os.path.join(out_dir,handle) for handle in new_model_handles]
+
+        #######
+        param_set:list[tuple[SimpleNamespace,list[str]]] = []
+        all_phenix_kwargs=[]
+        for i, model in enumerate(model_paths):
+            altloc_subset = altloc_subsets_list[i] if (altloc_subsets_list is not None) else None 
+            out_tag=f"loopEnd{self.loop}-{i+1}"
+            wc=self.endloop_wc if self.wc_anneal_loops==0 else min(self.endloop_wc,self.wc_anneal_start+(self.loop/self.wc_anneal_loops)*(self.endloop_wc-self.wc_anneal_start))
+            num_macro_cycles=self.num_end_loop_refine_cycles
+            if alternate_strategy:
+                wc = 3
+                num_macro_cycles=1
+            if self.refinement==self.PHENIX:
+                phenix_kwargs = dict(
+                    out_tag=out_tag,
+                    model_path=model,
+                    num_macro_cycles=num_macro_cycles,
+                    wc=wc,
+                    hold_water_positions=self.holding_water(),
+                    ordered_solvent=PHENIX_ORDERED_SOLVENT,
+                    refine_occupancies=False,
+                    max_sigma_movement_of_selected=0.1,
+                    altloc_subset=altloc_subset,
+                    refine_hydrogens=refine_H or refine_H_before_end,
+                )
+                refine_params = self.get_refine_params_phenix(
+                        **phenix_kwargs
+                    )
+            elif self.refinement == self.REFMAC:
+                refine_params=self.get_refine_params_refmac(
+                    out_tag,
+                    model_path=model,
+                    unrestrained=False,
+                    refine_water_occupancies=True,
+                    min_trials=1,
+                    max_trials=10,
+                    # dampA=0.1,
+                    # dampB=0.25,
+                    # dampA=1,
+                    # dampB=1,
+                    # dampA=0.6,
+                    # dampB=0.6,
+                    # dampC=0.8,
+                    dampA=0.05,
+                    dampB=0.25,
+                    dampC=0.5,
+                    wc=0.5,
+                    altloc_subset=altloc_subset
+                )
+            param_set.append(refine_params)
+            all_phenix_kwargs.append(phenix_kwargs)
+        param_sets=[param_set,]
+        if refine_H_before_end:
+            assert self.refinement==self.PHENIX
+            extra_H_refine_param_set=[]
+            for phenix_kwargs in all_phenix_kwargs:
+                new_args=dict(phenix_kwargs)
+                new_args["model_path"]=self.get_phenix_out_path(phenix_kwargs["out_tag"])
+                #new_args["num_macro_cycles"]=1
+                new_args["refine_hydrogens"]=False
+                assert  new_args["model_path"] is not None
+                extra_H_refine_param_set.append(self.get_refine_params_phenix(**new_args))
+            param_sets.append(extra_H_refine_param_set)
+            '''
+            extra_H_refine_param_setA=[]
+            # snap to riding H
+            NUM_SINGLE_RIDING_H_LOOPS=3
+            for _ in range(NUM_SINGLE_RIDING_H_LOOPS): # Workaround phenix using decreasing geo weight each loop.
+                for phenix_kwargs in all_phenix_kwargs: 
+                    new_args=dict(phenix_kwargs)
+                    new_args["model_path"]=self.get_phenix_out_path(phenix_kwargs["out_tag"])
+                    new_args["num_macro_cycles"]=1
+                    new_args["refine_hydrogens"]=False
+                    new_args["water_and_H_only"]=True
+                    assert  new_args["model_path"] is not None
+                    extra_H_refine_param_setA.append(self.get_refine_params_phenix(**new_args))
+                param_sets.append(extra_H_refine_param_setA)
+            # Fix waters
+            extra_H_refine_param_setB=[]
+            for phenix_kwargs in all_phenix_kwargs:
+                new_args=dict(phenix_kwargs)
+                new_args["model_path"]=self.get_phenix_out_path(phenix_kwargs["out_tag"])
+                #new_args["num_macro_cycles"]=1 #NOTE
+                new_args["refine_hydrogens"]=False
+                new_args["water_and_H_only"]=True
+                assert  new_args["model_path"] is not None
+                extra_H_refine_param_setB.append(self.get_refine_params_phenix(**new_args))
+            param_sets.append(extra_H_refine_param_setB)
+            '''
+        return self.batch_refine(f"loopEnd{self.loop}",param_sets, **kwargs)
+
+
+    def nice_long_refine(self,model_path,**kwargs)->str:
+        print("Performing nice long restrained refinement ")
+        if self.refinement==self.PHENIX:
+            refine_params_H_refine = self.get_refine_params_phenix(
+                f"loopStart{self.loop}",
+                model_path=model_path,
+                num_macro_cycles=2 * self.num_end_loop_refine_cycles,
+                refine_hydrogens=True, # NOTE  the hydrogens get rotated around to the wrong place, so need to do this every now and then. Subsequent riding H refine idealizes the hydrogen ADP and brings Rfree back up. (Possible to get to solution without for challenge without doing this, but you may have to get lucky and also have to do enough refines for the hydrogens to slowly rotate around to the right places)
+                hold_water_positions=True
+            )
+            working_model = self.refine(
+                refine_params_H_refine,
+                **kwargs
+            )
+            refine_params = self.get_refine_params_phenix(
+                f"loopStart{self.loop}",
+                model_path=working_model,
+                num_macro_cycles=2 * self.num_end_loop_refine_cycles,
+                refine_hydrogens=False, 
+            )
+            return self.refine(
+                refine_params,
+                **kwargs
+            )
+        elif self.refinement == self.REFMAC:
+            print("Not implemented for refmac")
+            return model_path
+
+
+    def regular_refine(self,model_path,altloc_subset=None,num_loops_override=None,refine_H=False,
+                       disable_nqh_flips=False,runtag=None,ordered_solvent=None,hold_water_override=None,
+                       wc_override=None,hold_protein_override=None, **kwargs)->str:
+        print("Performing post-reallotment restrained refinement ")
+        tag = "" if runtag is None else f"-{runtag}"
+        if self.refinement==self.PHENIX:
+            wc = self.wc_anneal_start if self.wc_anneal_loops==0 else min(self.endloop_wc,self.wc_anneal_start+(self.loop/self.wc_anneal_loops)*(self.endloop_wc-self.wc_anneal_start))
+            wc = wc if wc_override is None else wc_override 
+            refine_params = self.get_refine_params_phenix(
+                f"loopEnd{self.loop}{tag}",
+                model_path=model_path,
+                num_macro_cycles=self.num_end_loop_refine_cycles if num_loops_override is None else num_loops_override,
+                wc= wc,
+                hold_water_positions=self.holding_water() if hold_water_override is None else hold_water_override,
+                hold_protein_positions=False if hold_protein_override is None else hold_protein_override,
+                #refine_occupancies=False,
+                #ordered_solvent=False,
+                ordered_solvent=PHENIX_ORDERED_SOLVENT if ordered_solvent is None else ordered_solvent,
+                refine_occupancies=False,
+                disable_NQH_flips=disable_nqh_flips,
+                #max_sigma_movement_of_selected=0.05,
+                max_sigma_movement_of_selected=0.1,
+                altloc_subset=altloc_subset,
+                refine_hydrogens=refine_H,
+                #max_sigma_movement_of_selected=0.07,
+
+            )
+        elif self.refinement == self.REFMAC:
+            old_model_path = model_path
+            model_path = old_model_path[:-4]+"_sepChn.pdb"
+            self.prepare_pdb_and_read_altlocs(old_model_path,model_path,sep_chain_format=True)
+
+            refine_params=self.get_refine_params_refmac(
+                f"loopEnd{self.loop}",
+                model_path=model_path,
+                unrestrained=False,
+                refine_water_occupancies=True,
+                min_trials=1,
+                max_trials=30,
+                # dampA=0.1,
+                # dampB=0.25,
+                # dampA=1,
+                # dampB=1,
+                # dampA=0.6,
+                # dampB=0.6,
+                # dampC=0.8,
+                dampA=0.05,
+                dampB=0.25,
+                dampC=0.5,
+                wc=0.5
+            )
         return self.refine(
-            model_path,
-            "loopEnd",
-            num_macro_cycles=self.num_end_loop_refine_cycles,
-            wc=min(1,self.wc_anneal_start+(self.loop/self.wc_anneal_loops)*(1-self.wc_anneal_start)),
-            #hold_water_positions= self.holding_water(),  
-            hold_water_positions= True,
+            refine_params,
             **kwargs
         )
+
     def holding_water(self)->bool:
         return self.loop<self.num_loops_water_held
-    def refine(self,model_path,out_tag,num_macro_cycles,wc=1,wu=1,optimize_R=False,hold_water_positions=False,debug_skip=False,shake=0)->str:
-        assert model_path[-4:]==".pdb", model_path
-        out_model_handle = os.path.basename(model_path)[:-4]
+    def get_out_path(self,out_tag,add_loop_num=True):
+        return f"{Untangler.output_dir}{self.model_handle}_{out_tag}{self.loop if add_loop_num else ''}.pdb"
+    def refine(self,refine_params:(tuple[SimpleNamespace,list[str]]),debug_skip=False,show_python_params=False,timeout_mins=None, skip_fail=False,delete_old_model_when_done=False,remove_tmpdir_on_end=False)->str:
+        if timeout_mins is None:
+            timeout_mins=3*self.altloc_subset_size
+        # assert model_path[-4:]==".pdb", model_path
+        timeout_mins*=TIMEOUT_MINS_FACTOR
+        P, args = refine_params
+        out_path = self.get_out_path(P.out_tag,add_loop_num=False)
+        assert refine_params[0].model_path is not None and os.path.exists(refine_params[0].model_path), refine_params[0]
         if not debug_skip:
-            args=["bash", 
-              f"{self.working_dir}/{self.refine_shell_file}",f"{model_path}",f"{out_tag}",
-              "-c",f"{wc}",
-              "-u",f"{wu}",
-              "-n",f"{num_macro_cycles}",
-              "-o",f"{self.model_handle}_{out_tag}",
-              "-s",f"{shake}",
-              "-d", self.hkl_handle]
-            for bool_param, flag in ([hold_water_positions,"-h"],[optimize_R,"-r"]):
-                if bool_param:
-                    args.append(flag)
-            print (f"Running {args}")
-            subprocess.run(args)#,stdout=log)
-        out_path = f"{self.output_dir}/{self.model_handle}_{out_tag}.pdb"
+            max_attempts=6
+            attempt=0
+            backup_path = out_path+'#'
+            if os.path.abspath(refine_params[0].model_path)!=os.path.abspath(out_path): # So as not to disrupt multiple refines using same file output name
+                if os.path.exists(out_path):
+                    shutil.move(out_path,backup_path)
+            while True:
+                if show_python_params:
+                    print (f"Params: {P}")
+                print (f"|+ Running: {' '.join(args)}")
+                try:
+                    subprocess.run(args,timeout=60*timeout_mins)#,stdout=log)
+                except Exception as e:
+                    print(f"Error: {e}")
 
+                if os.path.exists(out_path): #TODO replace with direct way to check for success
+                    break
+                elif attempt+1 < max_attempts:
+                    attempt+=1
+                    print(f"Warning: refinement failed for unknown reason! Retrying...")
+                    sleep(2)
+                elif skip_fail:
+                    print(f"refinement failed {max_attempts} times! Skipping...")
+                    return None
+                else:
+                    raise Exception(f"refinement failed {max_attempts} times!")
+
+            if delete_old_model_when_done:
+                os.remove(refine_params[0].model_path)
+            if remove_tmpdir_on_end:
+                handle = os.path.basename(out_path)[:-4]
+                tmp_refine_subdir=f"{UntangleFunctions.UNTANGLER_WORKING_DIRECTORY}/Refinement/tmp_refinement/{handle}/"
+                if os.path.isdir(tmp_refine_subdir):
+                    try:
+                        shutil.rmtree(tmp_refine_subdir)
+                    except Exception as e:
+                        print(e)
+                        print("Ignoring...")
+            # NOTE if somethin goes wrong here, the out_path is a file copied from Refinement/tmp_refinement/, so it can be recovered.
+            self.prepare_pdb_and_read_altlocs(out_path,out_path+"tmp",sep_chain_format=False) 
+            shutil.move(out_path+"tmp",out_path)
+
+        
         return out_path
+
+    def get_refine_params_refmac(self,out_tag,model_path,unrestrained=False,refine_water_occupancies=False, turn_off_bulk_solvent=TURN_OFF_BULK_SOLVENT,
+                                 altloc_subset=None,
+                                 min_trials=0,max_trials=None,
+                                 wc=0.5,dampA=0.01,dampB=0.05,dampC=0.1):
+        assert altloc_subset is None, "altloc subset not implemented!"
+        
+        reflections_path = self.hkl_path
+        param_dict = locals()
+        del param_dict["self"]
+        P = SimpleNamespace(**param_dict)
+
+        args=["bash", 
+            f"{self.refine_refmac_shell_file}",f"{P.model_path}",f"{P.reflections_path}",
+            "-o",f"{self.model_handle}_{P.out_tag}",
+        ]
+        if P.min_trials > 0:
+            args.extend(["-m",f"{P.min_trials}"])
+        if P.max_trials is not None:
+            args.extend(["-n",f"{P.max_trials}"])
+        args.extend([
+            "-A",f"{P.dampA}",
+            "-B",f"{P.dampB}",
+            "-C",f"{P.dampC}",
+            "-c",f"{P.wc}",
+        ])
+        for bool_param, flag in ([P.unrestrained,"u"],[P.refine_water_occupancies,"W"],[P.turn_off_bulk_solvent,"t"]):
+            if bool_param:
+                args.append(f"-{flag}")
+        return P, args
+
+
+    def get_phenix_out_path(self,out_tag):
+        return self.get_out_path(out_tag,add_loop_num=False)
+    def get_refine_params_phenix(self, out_tag=None, model_path=None,num_macro_cycles=None, # mandatory
+                          wc=None,wu=1., shake=0., optimize_R=False,
+                          hold_water_positions=False,hold_protein_positions=False,
+                          refine_occupancies=False,turn_off_bulk_solvent=TURN_OFF_BULK_SOLVENT,ordered_solvent=False,
+                          no_restrain_movement=False,max_sigma_movement_of_selected=0.1,refine_hydrogens=False, # restraining movement refers to the reference_coordinate_restraints option
+                          altloc_subset=None,disable_NQH_flips=False,restrain_protein_movement=False,
+                          water_and_H_only=False):
+        if altloc_subset is not None:
+            altloc_subset = ''.join(altloc_subset)  
+        if wc is None:
+            wc = self.default_wc
+        ### Override next_model with formatted one.
+        #next_model = model_path[:-4]+"_fmtd.pdb"
+
+        # next_model=model_path[:-4]+"_sep_chains.pdb"
+        # # Create formatted
+        # self.prepare_pdb_and_read_altlocs(model_path,next_model,sep_chain_format=True)
+
+        #model_path = next_model 
+        ###
+        if PHENIX_FREEZE_WATER:
+            hold_water_positions=True
+            
+        disable_CDL = PHENIX_DISABLE_CDL
+
+        assert (not hold_water_positions) or (not hold_protein_positions) or refine_hydrogens
+        
+        reflections_path = self.hkl_path
+        param_dict = locals()
+        del param_dict["self"]
+        #del param_dict["next_model"]
+        #####################
+
+        P = SimpleNamespace(**param_dict)
+        assert P.model_path is not None
+  
+        args=["bash", 
+            f"{self.refine_shell_file}",f"{P.model_path}",f"{P.reflections_path}",
+            "-c",f"{P.wc}",
+            "-u",f"{P.wu}",
+            "-n",f"{P.num_macro_cycles}",
+            "-o",f"{self.model_handle}_{P.out_tag}",
+            "-s",f"{P.shake}",
+            "-q",f"{P.max_sigma_movement_of_selected}",
+        ]
+        if altloc_subset is not None:
+            args+= ["-a",altloc_subset]
+        # TODO make a dict...
+        for bool_param, flag in ([P.hold_water_positions,"-h"],[P.refine_hydrogens,"-H"],[P.optimize_R,"-r"],
+                                 [P.hold_protein_positions,"-p"],[P.refine_occupancies,"-O"],[P.turn_off_bulk_solvent,"-t"],
+                                 [P.ordered_solvent,"-S"],[P.no_restrain_movement,"-R"],[P.disable_CDL,"-C"],
+                                 [P.disable_NQH_flips,"-N"],[P.restrain_protein_movement,"-P"], 
+                                 [P.water_and_H_only, "-Z"]):
+            if bool_param:
+                args.append(flag)
+        return P, args
+
+    def batch_refine(self,batch_tag,refine_arg_sets_series:list[list[tuple[SimpleNamespace,list[str]]]],debug_skip=False,remove_tmpdir_on_end=True)->str:
+        out_directory = os.path.join(self.output_dir,"batchRefine",f"{self.model_handle}_{batch_tag}","")
+        if not debug_skip:
+            if os.path.isdir(out_directory):
+                shutil.rmtree(out_directory) 
+            os.makedirs(out_directory,exist_ok=True) 
+            # Remove files from any previous call
+            
+            def subfolder_path(altloc_subset):
+                if altloc_subset is None:
+                    return os.path.join(out_directory,"full","")
+                return os.path.join(out_directory,"".join(altloc_subset),"")
+            print(subfolder_path("AB"))
+            for altloc_subset in [arg_set[0].altloc_subset for arg_set in refine_arg_sets_series[0]]:
+                os.makedirs(subfolder_path(altloc_subset),exist_ok=True) 
+
+            # TODO folder in output/refine_logs/
+        
+            global pooled_method # not sure if this is a good idea. Did this because it tries to pickle but fails if local. Try replacing with line: multiprocessing.set_start_method(‘fork’)
+            def pooled_method(i):
+                ####
+                # Attempt to reduce phenix seg faults.
+                #sleep(2*(i%self.num_threads)) 
+                sleep(0.8*(i%self.num_threads)) 
+                ####
+                altloc_subset = None
+                for j,refine_arg_sets in enumerate(refine_arg_sets_series):
+                    if len(refine_arg_sets_series)==0:
+                        print(f"Refining {i+1}/{len(refine_arg_sets_series[0])}")
+                    else:
+                        print(f"Refining {i+1}.{j+1}/{len(refine_arg_sets_series[0])}.{len(refine_arg_sets_series)}")
+
+                    out_path = self.refine(refine_arg_sets[i],skip_fail=True,remove_tmpdir_on_end=remove_tmpdir_on_end)
+                    if altloc_subset is None:
+                        altloc_subset=refine_arg_sets[i][0].altloc_subset
+                    else:
+                        assert altloc_subset==refine_arg_sets[i][0].altloc_subset
+                if out_path is not None and os.path.exists(out_path):
+                    shutil.move(out_path,os.path.join(
+                        subfolder_path(altloc_subset),f"{batch_tag}_{i+1}.pdb"
+                    )) 
+                else:
+                    print(f"Warning: refinement {i} failed! Skipping...")
+            with Pool(self.num_threads) as p:
+                p.map(pooled_method,range(len(refine_arg_sets_series[0])))
+        return out_directory
+
+
 
 
     def P_accept_swap(self,deltaE,max_wE_increase,metropolis_hastings=True): 
@@ -269,110 +1666,144 @@ class Untangler():
         return np.exp(-deltaE/(k*self.acceptance_temperature))
 
 
-    # def refine_for_positions_costly(self,model_path,**kwargs)->str:
-    #     #TODO reduce num cycles if Rfree doesn't decrease.
-    #     #  
-    #     reflections_path=pdb_data_dir()+"refme.mtz" # NOTE
+    def refine_for_positions_costly(self,model_path,**kwargs)->str:
+        #TODO reduce num cycles if Rfree doesn't decrease.
+        #  
 
-    #     #model_path_A=model_path_B=model_path_C=model_path_D=model_path_E=model_path
+        refine_param_sets  = []
 
-    #     #TODO parallelise
-    #     model_path_A = self.refine(
-    #         model_path,
-    #         "unrestrained_A",
-    #         #num_macro_cycles=3,
-    #         num_macro_cycles=2,
-    #         wc=0,
-    #         hold_water_positions=True,
-    #         **kwargs
-    #     )
-    #     model_path_B = self.refine(
-    #         model_path,
-    #         "unrestrained_B",
-    #         num_macro_cycles=2,
-    #         wc=0.1,
-    #         shake=0.03,
-    #         hold_water_positions=True,
-    #         **kwargs
-    #     )
-    #     model_path_B = self.refine(
-    #         model_path_B,
-    #         "unrestrained_B",
-    #         num_macro_cycles=1,
-    #         wc=0,
-    #         wu=1,
-    #         hold_water_positions=True,
-    #         **kwargs
-    #     )
 
-    #     # model_path_C = self.refine(
-    #     #     model_path,
-    #     #     "unrestrained_C",
-    #     #     num_macro_cycles=2,
-    #     #     optimize_R=True,
-    #     #     hold_water_positions=True,
-    #     #     **kwargs
-    #     # )
-    #     model_path_D = self.refine(
-    #         model_path,
-    #         "unrestrained_D",
-    #         num_macro_cycles=2,
-    #         optimize_R=True,
-    #         hold_water_positions=self.holding_water(),
-    #         **kwargs
-    #     )
+        #model_path_A=model_path_B=model_path_C=model_path_D=model_path_E=model_path
 
-    #     # model_path_E = self.refine(
-    #     #     model_path,
-    #     #     "unrestrained_E",
-    #     #     num_macro_cycles=3,
-    #     #     wc=0,
-    #     #     shake=0.03,
-    #     #     hold_water_positions=True,
-    #     #     **kwargs
-    #     # )
-    #     model_path_F = self.refine(
-    #         model_path,
-    #         "unrestrained_F",
-    #         #num_macro_cycles=5,
-    #         num_macro_cycles=3,
-    #         wc=0.1,
-    #         wu=0,
-    #         hold_water_positions=self.holding_water(),
-    #         **kwargs
-    #     )
-    #     lowest_Rfree_model=None
-    #     lowest_Rfree = np.inf
-    #     R_dict = {}
-    #     with open(f"{self.output_dir}refine_logs/{self.model_handle}_position_refine_Rs.txt","w") as f:
-    #         #for m_path in (model_path_A,model_path_B,model_path_C,model_path_D,model_path_E,model_path_F):
-    #         for m_path in (model_path_A,model_path_B,model_path_D,model_path_F):
-    #             Rwork,Rfree = get_R(m_path,reflections_path)
-    #             R_dict[m_path] = f"Rwork: {Rwork}, Rfree: {Rfree}"
-    #             if Rfree < lowest_Rfree:
-    #                 lowest_Rfree_model=m_path
-    #                 lowest_Rfree=Rfree
-    #                 print(f"Current positions model (Rwork | Rfree) - ({Rwork} | {Rfree})")
-    #             f.write(f"{m_path.split('/')[-1]} | {R_dict[m_path]}\n")
-    #     return lowest_Rfree_model
+        refine_param_sets.append(dict(
+            #num_macro_cycles=3,
+            num_macro_cycles=2,
+            wc=0,
+            hold_water_positions=True,
+            **kwargs
+        ))
+
+        assert False, "TODO: Sequential refine in batch"
+        refine_param_sets.append(
+            [dict(
+            num_macro_cycles=2,
+            wc=0.1,
+            shake=0.03,
+            hold_water_positions=True,
+            **kwargs
+            ),
+
+            dict(
+            num_macro_cycles=1,
+            wc=0,
+            wu=1,
+            hold_water_positions=True,
+            **kwargs)
+            ]
+        )
+
+        # model_path_C = self.refine(
+        #     model_path,
+        #     "unrestrained_C",
+        #     num_macro_cycles=2,
+        #     optimize_R=True,
+        #     hold_water_positions=True,
+        #     **kwargs
+        # )
+        refine_param_sets.append(dict(
+            model_path,
+            "unrestrained_D",
+            num_macro_cycles=2,
+            optimize_R=True,
+            hold_water_positions=self.holding_water(),
+            **kwargs
+        ))
+
+        # model_path_E = self.refine(
+        #     model_path,
+        #     "unrestrained_E",
+        #     num_macro_cycles=3,
+        #     wc=0,
+        #     shake=0.03,
+        #     hold_water_positions=True,
+        #     **kwargs
+        # )
+        refine_param_sets.append(dict(
+            model_path,
+            "unrestrained_F",
+            #num_macro_cycles=5,
+            num_macro_cycles=3,
+            wc=0.1,
+            wu=0,
+            hold_water_positions=self.holding_water(),
+            **kwargs
+        ))
+        out_dir = self.batch_refine(model_path,"unrestrained_options",refine_param_sets)
+
+
+
+        lowest_Rfree_model=None
+        lowest_Rfree = np.inf
+        R_dict = {}
+        reflections_path=pdb_data_dir()+"refme.mtz" # NOTE
+        # with open(f"{self.output_dir}refine_logs/{self.model_handle}_position_refine_Rs.txt","w") as f:
+        #     #for m_path in (model_path_A,model_path_B,model_path_C,model_path_D,model_path_E,model_path_F):
+        #     for m_path in (os.listdir(out_dir)):
+        #         Rwork,Rfree = get_R(m_path,reflections_path)
+        #         R_dict[m_path] = f"Rwork: {Rwork}, Rfree: {Rfree}"
+        #         if Rfree < lowest_Rfree:
+        #             lowest_Rfree_model=m_path
+        #             lowest_Rfree=Rfree
+        #             print(f"Current positions model (Rwork | Rfree) - ({Rwork} | {Rfree})")
+        #         f.write(f"{m_path.split('/')[-1]} | {R_dict[m_path]}\n")
+        best_model = self.determine_best_model(out_dir,minimize_wE=False)
+
+        return lowest_Rfree_model
 
 
 
 
 def main():
-    if len(sys.argv)!=3:
-        print("Usage: python3.9 untangle.py data/myInitialModel.pdb data/myReflections.mtz")
+    if len(sys.argv) not in [3,4]:
+        print("Usage: python3.9 untangle.py data/myInitialModel.pdb data/myReflections.mtz [tangle_evaluation_reference_model]")
         return
 
     starting_model = sys.argv[1]
     xray_data = sys.argv[2]
-    Untangler().run(
+    if len(sys.argv)==3:
+        solution_reference=None
+    if len(sys.argv)==4:
+        solution_reference=sys.argv[3]
+    Untangler(
+        # max_num_best_swaps_considered=5,
+        default_wc=1,
+        endloop_wc=1, num_end_loop_refine_cycles=6,
+        #endloop_wc=3, num_end_loop_refine_cycles=1,
+        refine_for_positions_geo_weight=0,
+        starting_num_best_swaps_considered=50,
+        max_num_best_swaps_considered=50,
+        altloc_subset_size=2,
+        unrestrained_damp=0,
+        #refine_for_positions_geo_weight=0.03,
+        num_refine_for_positions_macro_cycles_phenix=1,
+        #max_bond_changes=2,
+        max_bond_changes=99999,
+        weight_factors = {
+            ConstraintsHandler.BondConstraint: 0.1,
+            ConstraintsHandler.AngleConstraint: 80,
+            ConstraintsHandler.NonbondConstraint: 0.1,
+            ConstraintsHandler.ClashConstraint: 1e2,
+            ConstraintsHandler.TwoAtomPenalty: 0,
+        },
+        solution_reference=solution_reference,
+        ).run(
         starting_model,
         xray_data,
-        desired_score=18.4,
-        max_num_runs=100
+        desired_score=18.4, # score to stop at
+        max_num_runs=5,
     )
 if __name__=="__main__":
     main()
+
 
 # %%
