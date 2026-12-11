@@ -1,7 +1,7 @@
 # Untangler - Connectivity optimization for ensemble models
 
 > [!WARNING]
-> This branch represents the repository in the state at which it solves the challenge. It has severe limitations that have since been fixed. For end-users interested in a quick and easy reduction in clashscores without the CPLEX solver, try [`low_compute_clash_resolution`](https://github.com/Phoelionix/Untangler/tree/low_compute_clash_resolution). Developers, see the [`conformational_tree`](https://github.com/Phoelionix/Untangler/tree/conformational_tree) branch. 
+> This branch has severe limitations that have since been fixed, and should only be used for demonstration purposes. For end-users interested in a quick and easy reduction in clashscores without the CPLEX solver, try [`low_compute_clash_resolution`](https://github.com/Phoelionix/Untangler/tree/low_compute_clash_resolution). Developers, see the [`conformational_tree`](https://github.com/Phoelionix/Untangler/tree/conformational_tree) branch. 
 
 An algorithm to address connectivity traps in ensemble refinement, for solving James Holton's [Untangle Challenge](https://bl831.als.lbl.gov/~jamesh/challenge/twoconf/). 
 
