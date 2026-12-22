@@ -75,7 +75,7 @@ occupancy_max=1 # Don't change this. Phenix currently just removes waters that r
 occupancy=0.17
 
 
-while getopts ":a:f:o:u:c:e:n:s:q:wxhprgtzABCDEFGHLMNOPQRSTUVWXYZ" flag; do
+while getopts ":a:f:o:u:c:e:n:s:q:bwxhprgtzABCDEFGHLMNOPQRSTUVWXYZ" flag; do
  case $flag in
     a) altlocs_to_refine=$OPTARG
     ;;
